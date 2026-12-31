@@ -1,0 +1,507 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Keysight EDUX1052A Digital Storage Oscilloscope</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="viewport-stage" id="viewport-stage">
+    <div class="scope-assembly" id="scope-assembly">
+      <!-- Main Oscilloscope Chassis -->
+      <div class="scope-chassis" role="application" aria-label="Keysight EDUX1052A Digital Storage Oscilloscope">
+
+        <!-- TOP HEADER BAR -->
+        <header class="top-header">
+          <div class="header-left">
+            <!-- Keysight Red Waveform Logo -->
+            <div class="keysight-brand">
+              <svg class="keysight-wave-svg" viewBox="0 0 64 26" aria-hidden="true">
+                <polyline points="2,14 9,14 13,5 18,22 23,3 28,24 33,4 38,22 43,7 48,18 52,14 62,14"
+                  fill="none" stroke="#e2231a" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <span class="keysight-wordmark">KEYSIGHT</span>
+            </div>
+            <span class="model-name">EDUX1052A</span>
+            <span class="model-subtitle">Digital Storage Oscilloscope</span>
+          </div>
+
+          <div class="header-divider"></div>
+
+          <div class="header-specs">
+            <span>50 MHz</span>
+            <span>1 GSa/s</span>
+          </div>
+
+          <div class="header-divider"></div>
+
+          <div class="header-right">
+            <div class="megazoom-logo" aria-label="MEGAZoom">
+              <span class="mz-mega">MEGA</span><span class="mz-z-wrap"><span class="mz-z-ring"></span><span class="mz-z">Z</span></span><span class="mz-oom">oom</span>
+            </div>
+            <div class="infiniivision-logo">InfiniiVision</div>
+          </div>
+        </header>
+
+        <!-- MAIN BODY: LEFT LCD BEZEL + RIGHT CONTROL PANEL -->
+        <main class="main-body">
+
+          <!-- LEFT MATTE-BLACK BEZEL -->
+          <section class="left-bezel" aria-label="Display and Softkeys">
+            <div class="lcd-recess">
+              <div class="lcd-screen" id="lcd-screen">
+
+                <!-- LCD Top Status Bar -->
+                <div class="lcd-topbar">
+                  <div class="tb-channels">
+                    <div class="tb-ch tb-ch1" id="tb-ch1">
+                      <span class="tb-ch-num">1</span>
+                      <span class="tb-ch-val" id="val-ch1-scale">500<span class="unit">mV/</span></span>
+                    </div>
+                    <div class="tb-ch tb-ch2" id="tb-ch2">
+                      <span class="tb-ch-num">2</span>
+                      <span class="tb-ch-val" id="val-ch2-scale">500<span class="unit">mV/</span></span>
+                    </div>
+                  </div>
+                  <div class="tb-timebase">
+                    <span class="tb-pos" id="val-hpos">0.0s</span>
+                    <span class="tb-scale" id="val-tscale">200.0<span class="unit">µs/</span></span>
+                  </div>
+                  <div class="tb-acq-mode" id="val-acq-mode">Auto</div>
+                  <div class="tb-trigger" id="tb-trigger">
+                    <svg class="trig-edge-icon" viewBox="0 0 14 14" aria-hidden="true">
+                      <polyline points="2,11 7,11 7,3 12,3" fill="none" stroke="#f2e84b" stroke-width="1.5" />
+                      <polyline points="5,7 7,4 9,7" fill="none" stroke="#f2e84b" stroke-width="1.4" />
+                    </svg>
+                    <span class="tb-trig-src" id="val-trig-src">1</span>
+                    <span class="tb-trig-lvl" id="val-trig-lvl">-20.0<span class="unit">mV</span></span>
+                  </div>
+                </div>
+
+                <!-- LCD Middle Area: Waveform Graticule + Right Softkey Menu -->
+                <div class="lcd-middle">
+                  <div class="graticule-wrap">
+                    <canvas id="scope-canvas"></canvas>
+
+                    <!-- Floating DVM Overlay Box -->
+                    <div class="dvm-overlay" id="dvm-overlay">
+                      <div class="dvm-main-row">
+                        <span class="dvm-digits" id="dvm-digits">1.00</span>
+                        <div class="dvm-meta">
+                          <span class="dvm-mode-label" id="dvm-mode-label">Frequency</span>
+                          <span class="dvm-unit" id="dvm-unit">kHz</span>
+                        </div>
+                      </div>
+                      <div class="dvm-sub-row" id="dvm-sub-row">
+                        <span>Frequency:</span>
+                        <span id="dvm-sub-val">999.98Hz</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- On-Screen Softkey Menu -->
+                  <aside class="lcd-menu" aria-label="On-screen Menu">
+                    <div class="lcd-menu-brand">
+                      <svg class="lcd-brand-wave" viewBox="0 0 36 16" aria-hidden="true">
+                        <polyline points="1,9 5,9 7,3 10,14 13,2 16,14 19,3 22,13 25,5 28,11 31,9 35,9"
+                          fill="none" stroke="#e2231a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                      <div class="lcd-brand-text">
+                        <span class="lcd-brand-ks">KEYSIGHT</span>
+                        <span class="lcd-brand-tech">TECHNOLOGIES</span>
+                      </div>
+                    </div>
+
+                    <div class="lcd-menu-title" id="lcd-menu-title">Analyze</div>
+
+                    <div class="lcd-softkeys" id="lcd-softkeys">
+                      <div class="lcd-softkey active" data-softkey="0">
+                        <div class="sk-label">Features</div>
+                        <div class="sk-value has-icon"><span class="sk-dvm-icon"></span>DVM</div>
+                      </div>
+                      <div class="lcd-softkey" data-softkey="1">
+                        <div class="sk-label">Source</div>
+                        <div class="sk-value">1</div>
+                      </div>
+                      <div class="lcd-softkey" data-softkey="2">
+                        <div class="sk-label">Mode</div>
+                        <div class="sk-value has-arrow"><span class="sk-arrow">↻</span>Frequency</div>
+                      </div>
+                      <div class="lcd-softkey" data-softkey="3">
+                        <div class="sk-label">Transparent</div>
+                        <div class="sk-checkbox" id="sk-transparent-box"></div>
+                      </div>
+                      <div class="lcd-softkey disabled" data-softkey="4">
+                        <div class="sk-label">Auto Range</div>
+                        <div class="sk-checkbox"></div>
+                      </div>
+                      <div class="lcd-softkey empty" data-softkey="5"></div>
+                    </div>
+                  </aside>
+                </div>
+
+                <!-- LCD Bottom Measurement Bar -->
+                <div class="lcd-bottombar">
+                  <div class="bm-dvm-mini" id="bm-dvm-mini">
+                    <span class="bm-mini-digits" id="bm-mini-digits">1.00</span>
+                    <div class="bm-mini-units">
+                      <span id="bm-mini-top">Hz</span>
+                      <span id="bm-mini-bot">k</span>
+                    </div>
+                  </div>
+                  <div class="bm-meas-list" id="bm-meas-list">
+                    <div class="bm-meas-item">
+                      <span class="bm-meas-name">Freq(1):</span>
+                      <span class="bm-meas-val">1.0001kHz</span>
+                    </div>
+                    <div class="bm-meas-item">
+                      <span class="bm-meas-name">Pk-Pk(1):</span>
+                      <span class="bm-meas-val">2.59V</span>
+                    </div>
+                    <div class="bm-meas-item">
+                      <span class="bm-meas-name">Phase(1→2):</span>
+                      <span class="bm-meas-val">91.79°</span>
+                    </div>
+                  </div>
+                </div>
+
+              </div>
+            </div>
+
+            <!-- Physical Softkey Column (Back + 6 Softkeys) -->
+            <div class="bezel-softkey-col">
+              <button class="hw-btn hw-back" data-control="back" title="Back">Back</button>
+              <div class="hw-softkeys-stack">
+                <button class="hw-btn hw-softkey" data-control="softkey-0" data-softkey-btn="0" aria-label="Softkey 1"></button>
+                <button class="hw-btn hw-softkey" data-control="softkey-1" data-softkey-btn="1" aria-label="Softkey 2"></button>
+                <button class="hw-btn hw-softkey" data-control="softkey-2" data-softkey-btn="2" aria-label="Softkey 3"></button>
+                <button class="hw-btn hw-softkey" data-control="softkey-3" data-softkey-btn="3" aria-label="Softkey 4"></button>
+                <button class="hw-btn hw-softkey" data-control="softkey-4" data-softkey-btn="4" aria-label="Softkey 5"></button>
+                <button class="hw-btn hw-softkey" data-control="softkey-5" data-softkey-btn="5" aria-label="Softkey 6"></button>
+              </div>
+            </div>
+          </section>
+
+          <!-- RIGHT CONTROL PANEL -->
+          <section class="right-controls" aria-label="Oscilloscope Controls">
+
+            <!-- UPPER SECTION: AutoScale/DefaultSetup | Horizontal | Run/Stop/Single -->
+            <div class="ctrl-upper">
+              <div class="ctrl-left-utility">
+                <button class="hw-btn hw-light" data-control="auto-scale">Auto<br>Scale</button>
+                <button class="hw-btn hw-dark" data-control="default-setup">Default<br>Setup</button>
+              </div>
+
+              <!-- Horizontal Group -->
+              <div class="group-box horizontal-group">
+                <div class="group-title-line">
+                  <span class="line"></span>
+                  <span class="title">Horizontal</span>
+                  <span class="line"></span>
+                </div>
+                <div class="horiz-grid">
+                  <!-- Large Timebase Knob -->
+                  <div class="knob-unit">
+                    <span class="push-hint">Push<br>Fine</span>
+                    <div class="knob-row">
+                      <svg class="wave-glyph narrow" viewBox="0 0 18 14" aria-hidden="true">
+                        <path d="M2,7 Q5,1 8,7 T14,7" fill="none" stroke="#b5bbc2" stroke-width="1.3" />
+                      </svg>
+                      <button class="rotary-knob knob-lg" data-knob="timebase" data-push="timebase-fine" aria-label="Horizontal Timebase">
+                        <span class="knob-cap"><span class="knob-notch"></span></span>
+                      </button>
+                      <svg class="wave-glyph wide" viewBox="0 0 22 14" aria-hidden="true">
+                        <path d="M1,7 Q6,1 11,7 T21,7" fill="none" stroke="#b5bbc2" stroke-width="1.3" />
+                      </svg>
+                    </div>
+                  </div>
+
+                  <!-- Acquire + Zoom -->
+                  <div class="horiz-mid-btns">
+                    <button class="hw-btn hw-dark hw-sm" data-control="acquire">Acquire</button>
+                    <button class="hw-btn hw-round hw-dark" data-control="zoom" title="Zoom" aria-label="Zoom">
+                      <svg viewBox="0 0 16 16" class="zoom-svg" aria-hidden="true">
+                        <circle cx="6.8" cy="6.8" r="4.2" fill="none" stroke="#d5dae0" stroke-width="1.5" />
+                        <line x1="10" y1="10" x2="14" y2="14" stroke="#d5dae0" stroke-width="1.7" stroke-linecap="round" />
+                      </svg>
+                    </button>
+                  </div>
+
+                  <!-- Small Horizontal Position Knob -->
+                  <div class="knob-unit">
+                    <span class="push-hint">Push<br>Zero</span>
+                    <button class="rotary-knob knob-sm" data-knob="horiz-pos" data-push="horiz-zero" aria-label="Horizontal Position">
+                      <span class="knob-cap"><span class="knob-notch"></span></span>
+                    </button>
+                    <div class="arrow-pair">◀ ▶</div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Run/Stop & Single -->
+              <div class="ctrl-run-col">
+                <button class="hw-btn hw-run-stop is-running" id="btn-run-stop" data-control="run-stop">Run<br>Stop</button>
+                <button class="hw-btn hw-single" data-control="single">Single</button>
+              </div>
+            </div>
+
+            <!-- MIDDLE SECTION: Entry + Measure -->
+            <div class="ctrl-middle">
+              <!-- Entry Column -->
+              <div class="entry-group">
+                <div class="entry-title">Entry</div>
+                <div class="knob-unit">
+                  <button class="rotary-knob knob-md" data-knob="entry" data-push="entry-select" aria-label="Entry Knob">
+                    <span class="knob-cap"><span class="knob-notch"></span></span>
+                  </button>
+                  <span class="push-hint center">Push to<br>Select</span>
+                </div>
+                <div class="intensity-row">
+                  <button class="hw-btn hw-intensity-led is-lit" data-control="intensity" aria-label="Intensity"></button>
+                  <span class="circular-arrow">↻</span>
+                </div>
+                <div class="intensity-label">Intensity</div>
+              </div>
+
+              <!-- Measure Group -->
+              <div class="measure-group">
+                <div class="group-title-line">
+                  <span class="line"></span>
+                  <span class="title">Measure</span>
+                  <span class="line"></span>
+                </div>
+                <div class="measure-top-row">
+                  <button class="hw-btn hw-dark hw-med" data-control="analyze">Analyze</button>
+                  <button class="hw-btn hw-dark hw-med" data-control="meas">Meas</button>
+                  <button class="hw-btn hw-dark hw-med" data-control="cursors">Cursors</button>
+                  <div class="knob-unit cursor-knob-unit">
+                    <button class="rotary-knob knob-sm" data-knob="cursors" data-push="cursors-select" aria-label="Cursors Knob">
+                      <span class="knob-cap"><span class="knob-notch"></span></span>
+                    </button>
+                    <span class="push-hint nowrap">Push to select</span>
+                  </div>
+                </div>
+                <div class="measure-bot-row">
+                  <button class="hw-btn hw-dark hw-sq" data-control="save-recall">Save<br>Recall</button>
+                  <button class="hw-btn hw-dark hw-sq" data-control="utility">Utility</button>
+                  <button class="hw-btn hw-dark hw-sq" data-control="display">Display</button>
+                  <button class="hw-btn hw-dark hw-sq" data-control="quick-action">Quick<br>Action</button>
+                  <button class="hw-btn hw-dark hw-sq" data-control="save-usb">Save<br>to USB</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- LOWER SECTION: Vertical + Trigger -->
+            <div class="ctrl-lower">
+              <!-- Vertical Group -->
+              <div class="vertical-group">
+                <div class="group-title-line">
+                  <span class="line"></span>
+                  <span class="title">Vertical</span>
+                  <span class="line"></span>
+                </div>
+
+                <div class="vertical-grid">
+                  <!-- CH1 Column -->
+                  <div class="vert-col">
+                    <div class="knob-row-vert">
+                      <svg class="wave-glyph small-amp" viewBox="0 0 14 14" aria-hidden="true">
+                        <path d="M1,7 Q4,4 7,7 T13,7" fill="none" stroke="#b5bbc2" stroke-width="1.2" />
+                      </svg>
+                      <button class="rotary-knob knob-md" data-knob="ch1-scale" data-push="ch1-fine" aria-label="Channel 1 Vertical Scale">
+                        <span class="knob-cap"><span class="knob-notch"></span></span>
+                      </button>
+                      <svg class="wave-glyph large-amp" viewBox="0 0 16 18" aria-hidden="true">
+                        <path d="M1,9 Q4.5,1 8,9 T15,9" fill="none" stroke="#b5bbc2" stroke-width="1.3" />
+                      </svg>
+                    </div>
+                    <button class="hw-btn hw-math-pill" id="btn-math" data-control="math">Math</button>
+                    <div class="knob-unit">
+                      <button class="rotary-knob knob-sm" data-knob="ch1-pos" data-push="ch1-zero" aria-label="Channel 1 Vertical Position">
+                        <span class="knob-cap"><span class="knob-notch"></span></span>
+                      </button>
+                      <div class="arrow-pair">▲ ▼</div>
+                    </div>
+                  </div>
+
+                  <!-- Center Vertical Buttons Column -->
+                  <div class="vert-mid-col">
+                    <span class="push-hint center">Push<br>for Fine</span>
+                    <button class="hw-btn hw-light hw-sm" data-control="fft">FFT</button>
+                    <button class="hw-btn hw-dark hw-sm" data-control="help">Help</button>
+                    <span class="push-hint center">Push<br>to Zero</span>
+                  </div>
+
+                  <!-- CH2 Column -->
+                  <div class="vert-col">
+                    <div class="knob-row-vert">
+                      <svg class="wave-glyph small-amp" viewBox="0 0 14 14" aria-hidden="true">
+                        <path d="M1,7 Q4,4 7,7 T13,7" fill="none" stroke="#b5bbc2" stroke-width="1.2" />
+                      </svg>
+                      <button class="rotary-knob knob-lg" data-knob="ch2-scale" data-push="ch2-fine" aria-label="Channel 2 Vertical Scale">
+                        <span class="knob-cap"><span class="knob-notch"></span></span>
+                      </button>
+                      <svg class="wave-glyph large-amp" viewBox="0 0 16 18" aria-hidden="true">
+                        <path d="M1,9 Q4.5,1 8,9 T15,9" fill="none" stroke="#b5bbc2" stroke-width="1.3" />
+                      </svg>
+                    </div>
+                    <button class="hw-btn hw-ch2-bar is-active" id="btn-ch2-bar" data-control="ch2-indicator" aria-label="Channel 2 Active"></button>
+                    <div class="knob-unit">
+                      <button class="rotary-knob knob-sm" data-knob="ch2-pos" data-push="ch2-zero" aria-label="Channel 2 Vertical Position">
+                        <span class="knob-cap"><span class="knob-notch"></span></span>
+                      </button>
+                      <div class="arrow-pair">▲ ▼</div>
+                    </div>
+                  </div>
+
+                  <!-- Channel Select Stack (1, 2, External) -->
+                  <div class="vert-ch-stack">
+                    <button class="hw-btn hw-ch-btn hw-ch1-btn is-active" id="btn-ch1" data-control="ch1">1</button>
+                    <button class="hw-btn hw-ch-btn hw-ch2-btn is-active" id="btn-ch2" data-control="ch2">2</button>
+                    <button class="hw-btn hw-light hw-ext-btn" data-control="external">External</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Trigger Column -->
+              <div class="trigger-group">
+                <div class="trigger-title">Trigger</div>
+                <span class="push-hint center">Push for 50%</span>
+                <button class="rotary-knob knob-sm" data-knob="trig-level" data-push="trig-50" aria-label="Trigger Level">
+                  <span class="knob-cap"><span class="knob-notch"></span></span>
+                </button>
+                <div class="trig-level-label">Level</div>
+                <button class="hw-btn hw-dark hw-trig-btn" data-control="trigger">Trigger</button>
+                <div class="force-wrap">
+                  <span class="force-label">Force</span>
+                  <button class="hw-btn hw-round-xs hw-dark" data-control="force-trig" aria-label="Force Trigger"></button>
+                </div>
+                <button class="hw-btn hw-light hw-wavegen-btn" data-control="wave-gen">Wave<br>Gen</button>
+              </div>
+            </div>
+
+          </section>
+        </main>
+
+        <!-- BOTTOM FRONT APRON -->
+        <footer class="bottom-apron" aria-label="Front Panel Connectors and Power">
+          <div class="apron-left">
+            <button class="hw-btn power-btn" data-control="power" aria-label="Power Switch"></button>
+            <div class="power-symbols">
+              <div class="pwr-row"><span class="pwr-cap"></span><span class="pwr-sym">○</span></div>
+              <div class="pwr-row"><span class="pwr-cap"></span><span class="pwr-sym">|</span></div>
+            </div>
+
+            <div class="usb-port" title="USB Host Port">
+              <div class="usb-inner">
+                <div class="usb-tongue"></div>
+              </div>
+            </div>
+            <svg class="usb-trident" viewBox="0 0 28 14" aria-hidden="true">
+              <line x1="3" y1="7" x2="23" y2="7" stroke="#9ea6af" stroke-width="1.3" />
+              <circle cx="3" cy="7" r="1.8" fill="#9ea6af" />
+              <polygon points="25,7 21,4.8 21,9.2" fill="#9ea6af" />
+              <path d="M9,7 L12,3 L16,3" fill="none" stroke="#9ea6af" stroke-width="1.1" />
+              <circle cx="17" cy="3" r="1.3" fill="#9ea6af" />
+              <path d="M12,7 L15,11 L19,11" fill="none" stroke="#9ea6af" stroke-width="1.1" />
+              <rect x="19" y="9.8" width="2.4" height="2.4" fill="#9ea6af" />
+            </svg>
+
+            <div class="probe-comp-group">
+              <span class="apron-tiny-label">Demo</span>
+              <div class="probe-posts">
+                <span class="metal-post" title="Probe Comp"></span>
+                <span class="metal-post" title="Ground"></span>
+              </div>
+              <div class="probe-labels">
+                <span class="apron-tiny-label">Probe<br>Comp</span>
+                <span class="ground-sym">⏚</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="apron-center">
+            <div class="bnc-socket" title="Gen Out">
+              <div class="bnc-nut">
+                <div class="bnc-barrel">
+                  <div class="bnc-dielectric">
+                    <div class="bnc-pin"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="gen-out-label">
+              <span class="esd-warn">⚠</span>
+              <span>Gen<br>Out</span>
+            </div>
+          </div>
+
+          <div class="apron-right">
+            <!-- CH1 BNC -->
+            <div class="ch-bnc-block">
+              <div class="bnc-badge badge-ch1">1</div>
+              <div class="bnc-socket ring-ch1" title="Channel 1 Input">
+                <div class="bnc-nut">
+                  <div class="bnc-barrel">
+                    <div class="bnc-dielectric">
+                      <div class="bnc-pin"></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="bnc-spec-text">
+                <span class="esd-warn">⚠</span>
+                <span>CH1 and CH2<br>Inputs<br>1MΩ ≈ 16pF<br>150V RMS</span>
+              </div>
+            </div>
+
+            <!-- CH2 BNC -->
+            <div class="ch-bnc-block">
+              <div class="bnc-badge badge-ch2">2</div>
+              <div class="bnc-socket ring-ch2" title="Channel 2 Input">
+                <div class="bnc-nut">
+                  <div class="bnc-barrel">
+                    <div class="bnc-dielectric">
+                      <div class="bnc-pin"></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="bnc-spec-text">
+                <span class="esd-warn">⚠</span>
+                <span>Ext Trig<br>Input<br>30V RMS</span>
+              </div>
+            </div>
+
+            <!-- Ext Trig BNC -->
+            <div class="ch-bnc-block">
+              <div class="bnc-badge badge-ext">Ext<br>Trig</div>
+              <div class="bnc-socket ring-ext" title="External Trigger Input">
+                <div class="bnc-nut">
+                  <div class="bnc-barrel">
+                    <div class="bnc-dielectric">
+                      <div class="bnc-pin"></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </footer>
+
+      </div>
+
+      <!-- Bottom Rubber Feet -->
+      <div class="chassis-feet" aria-hidden="true">
+        <div class="chassis-foot"></div>
+        <div class="chassis-foot"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="oscilloscope-api.js"></script>
+  <script src="display.js"></script>
+  <script src="controls.js"></script>
+</body>
+</html>
