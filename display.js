@@ -1,6 +1,6 @@
 /**
  * LCD Graticule, Waveform Canvas Renderer, and DOM Status Sync
- * for the Keysight EDUX1052A UI.
+ * DIFF: actual sample timestamps and connection status for ESP32 Scope.
  */
 (function (global) {
   "use strict";
@@ -71,8 +71,8 @@
     }
     ctx.stroke();
 
-    // Orange dashed trigger level & center horizontal position lines
-    const trigOffsetDiv = -(state.trigger.levelVolts / (state.channels[1].voltsPerDiv || 0.5));
+    // DIFF: reference line uses the same vertical offset as the real trace.
+    const trigOffsetDiv = -state.channels[1].offsetDiv - state.trigger.levelVolts / (state.channels[1].voltsPerDiv || 1);
     const trigY = midY + trigOffsetDiv * cellH;
     const hPosDiv = -(state.timebase.positionSec / (state.timebase.scaleSecPerDiv || 200e-6));
     const trigX = midX + hPosDiv * cellW;
@@ -120,40 +120,53 @@
     ctx.fillText(label, 6.5, clampedY + 0.5);
   }
 
-  function generatePhotoPreviewSamples(ch, state, count) {
-    // 1 kHz sine wave at 200 us/div => 2 ms across 10 divisions => 2.0 full cycles
-    const totalTime = state.timebase.scaleSecPerDiv * COLS;
-    const freq = 1000;
-    const phaseRad = ch === 2 ? (-91.79 * Math.PI) / 180 : 0;
-    const vPeak = ch === 1 ? 1.295 : 1.05;
-    const samples = new Array(count);
-
-    for (let i = 0; i < count; i++) {
-      const t = (i / (count - 1) - 0.5) * totalTime - state.timebase.positionSec;
-      samples[i] = vPeak * Math.sin(2 * Math.PI * freq * t + phaseRad);
+  // DIFF: timebase in seconds/div; rising-edge alignment is display-only.
+  function captureWindow(state) {
+    const c = state.capture;
+    if (!c || c.times.length < 2) return null;
+    const times = c.times;
+    const values = c.values;
+    const span = state.timebase.scaleSecPerDiv * COLS;
+    const center = (times[0] + times[times.length - 1]) / 2;
+    let anchor = center;
+    let nearest = Infinity;
+    const level = state.trigger.levelVolts;
+    for (let i = 1; i < values.length; i++) {
+      if (values[i - 1] < level && values[i] >= level) {
+        const frac = (level - values[i - 1]) / (values[i] - values[i - 1]);
+        const edge = times[i - 1] + frac * (times[i] - times[i - 1]);
+        const distance = Math.abs(edge - center);
+        if (distance < nearest) {
+          nearest = distance;
+          anchor = edge;
+        }
+      }
     }
-    return samples;
+    return { start: anchor + state.timebase.positionSec - span / 2, span };
   }
 
-  function drawWaveform(samples, voltsPerDiv, offsetDiv, color, w, h) {
+  // DIFF: render received data at its true time and voltage coordinates.
+  // Uncaptured areas remain empty. Never generate a synthetic waveform.
+  function drawWaveform(samples, voltsPerDiv, offsetDiv, color, w, h, times, timeWindow) {
     if (!samples || samples.length < 2) return;
     const cellH = h / ROWS;
     const zeroY = h / 2 - offsetDiv * cellH;
-
     ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, w, h);
+    ctx.clip();
     ctx.strokeStyle = color;
     ctx.lineWidth = 2;
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
     ctx.shadowColor = color;
-    ctx.shadowBlur = 5;
-
+    ctx.shadowBlur = 3;
     ctx.beginPath();
-    const len = samples.length;
-    for (let i = 0; i < len; i++) {
-      const x = (i / (len - 1)) * w;
-      const divY = samples[i] / (voltsPerDiv || 0.5);
-      const y = zeroY - divY * cellH;
+    for (let i = 0; i < samples.length; i++) {
+      const x = times && timeWindow
+        ? (times[i] - timeWindow.start) / timeWindow.span * w
+        : i / (samples.length - 1) * w;
+      const y = zeroY - samples[i] / (voltsPerDiv || 1) * cellH;
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
@@ -167,31 +180,21 @@
     const w = canvas.width;
     const h = canvas.height;
     if (!w || !h) return;
-
     const state = api.getStateRef();
     drawGraticule(w, h, state);
-
     const cellH = h / ROWS;
-    const sampleCount = Math.max(320, Math.round(w));
-
-    // Draw CH2 first so CH1 overlaps cleanly as in the photo
-    if (state.channels[2].enabled) {
-      const ch2Samples = state.waveforms.ch2 || generatePhotoPreviewSamples(2, state, sampleCount);
-      drawWaveform(ch2Samples, state.channels[2].voltsPerDiv, state.channels[2].offsetDiv, state.channels[2].color, w, h);
+    const c = state.capture;
+    if (state.channels[2].enabled && state.waveforms.ch2) {
+      drawWaveform(state.waveforms.ch2, state.channels[2].voltsPerDiv, state.channels[2].offsetDiv, state.channels[2].color, w, h);
       drawChannelMarker(h / 2 - state.channels[2].offsetDiv * cellH, "2", state.channels[2].color);
     }
-
     if (state.channels[1].enabled) {
-      const ch1Samples = state.waveforms.ch1 || generatePhotoPreviewSamples(1, state, sampleCount);
-      drawWaveform(ch1Samples, state.channels[1].voltsPerDiv, state.channels[1].offsetDiv, state.channels[1].color, w, h);
+      drawWaveform(state.waveforms.ch1, state.channels[1].voltsPerDiv, state.channels[1].offsetDiv,
+        state.channels[1].color, w, h, c?.times, captureWindow(state));
       drawChannelMarker(h / 2 - state.channels[1].offsetDiv * cellH, "1", state.channels[1].color);
     }
-
-    if (state.math.enabled) {
-      const ch1 = state.waveforms.ch1 || generatePhotoPreviewSamples(1, state, sampleCount);
-      const ch2 = state.waveforms.ch2 || generatePhotoPreviewSamples(2, state, sampleCount);
-      const mathSamples = state.waveforms.math || ch1.map((v, i) => v - (ch2[i] || 0));
-      drawWaveform(mathSamples, state.channels[1].voltsPerDiv, 0, "#df4dff", w, h);
+    if (state.math.enabled && state.waveforms.math) {
+      drawWaveform(state.waveforms.math, state.channels[1].voltsPerDiv, 0, "#df4dff", w, h);
     }
   }
 
@@ -221,7 +224,8 @@
 
     if (hpos) hpos.textContent = state.timebase.positionText;
     if (tscale) tscale.innerHTML = formatValueWithUnit(state.timebase.scaleText);
-    if (acq) acq.textContent = state.running ? state.acqMode : "Stop";
+    // DIFF: Single waits for the next incoming frame.
+    if (acq) acq.textContent = state.singlePending ? "Single" : state.running ? state.acqMode : "Stop";
     if (trigSrc) trigSrc.textContent = state.trigger.source;
     if (trigLvl) trigLvl.innerHTML = formatValueWithUnit(state.trigger.levelText);
 
@@ -238,10 +242,51 @@
     setText("dvm-digits", state.dvm.digits);
     setText("dvm-mode-label", state.dvm.modeLabel);
     setText("dvm-unit", state.dvm.unit);
+    // DIFF: measurements and network state reflect received samples only.
+    setText("dvm-sub-label", state.dvm.subLabel);
     setText("dvm-sub-val", state.dvm.subValue);
     setText("bm-mini-digits", state.dvm.miniDigits);
     setText("bm-mini-top", state.dvm.miniTopUnit);
     setText("bm-mini-bot", state.dvm.miniBottomUnit);
+
+    // DIFF: differentiate server connection, device connection, stale data and local pause.
+    const link = state.connection;
+    const status = document.getElementById("scope-link-state");
+    if (status) {
+      let label;
+      let kind;
+      if (!link.browserConnected) { label = "SERVER OFFLINE"; kind = "offline"; }
+      else if (!link.deviceConnected) { label = "WAITING FOR ESP32"; kind = "waiting"; }
+      else if (!link.receiving) { label = "NO RECENT DATA"; kind = "waiting"; }
+      else if (state.singlePending) { label = "SINGLE ARMED"; kind = "waiting"; }
+      else if (!state.running) { label = "DISPLAY PAUSED"; kind = "waiting"; }
+      else { label = "LIVE"; kind = "live"; }
+      status.textContent = label;
+      status.dataset.state = kind;
+      if ((!link.receiving || !link.browserConnected) && state.capture) {
+        status.textContent += " · LAST CAPTURE";
+      }
+    }
+    const last = link.lastFrame;
+    const capture = state.capture;
+    const rate = capture?.sampleRate;
+    const observed = capture?.observedRate;
+    const formatRate = (v) => Number.isFinite(v) && v > 0 ? (v / 1000).toFixed(2) + " kS/s" : "--";
+    setText("scope-device", link.device || capture?.device || "—");
+    setText("scope-rate", "Nominal " + formatRate(rate) + " · observed " + formatRate(observed));
+    setText("scope-frame-info", capture ? "Frame " + capture.frame + " · " + capture.values.length + " samples" : "No capture");
+    setText("scope-loss", "RX " + link.framesReceived + " · rejected " + link.rejectedFrames +
+      " · gaps " + link.gapFrames + " · DMA " + (last?.dma_overflows ?? "—") +
+      " · queue " + (last?.queue_drops ?? "—") + " · send " + (last?.send_failures ?? "—"));
+    const error = document.getElementById("scope-last-error");
+    if (error) {
+      error.textContent = link.lastError || "";
+      error.hidden = !link.lastError;
+    }
+    const save = document.querySelector('[data-control="save-usb"]');
+    if (save) save.disabled = !capture;
+    const autoscale = document.querySelector('[data-control="auto-scale"]');
+    if (autoscale) autoscale.disabled = !capture;
 
     // Softkey Menu
     setText("lcd-menu-title", state.softkeys.title);
@@ -308,8 +353,15 @@
     renderCanvas();
   }
 
+  // DIFF: coalesce rapid frames to one browser paint.
+  let paintPending = false;
   api.onStateChange(() => {
-    updateAll();
+    if (paintPending) return;
+    paintPending = true;
+    global.requestAnimationFrame(() => {
+      paintPending = false;
+      updateAll();
+    });
   });
 
   global.addEventListener("resize", renderCanvas);

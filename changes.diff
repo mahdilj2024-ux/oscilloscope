@@ -1,0 +1,2584 @@
+--- a/oscilloscope-api.js
++++ b/oscilloscope-api.js
+@@ -1,20 +1,19 @@
+ /**
+- * Frontend-to-Backend Integration Bridge for the Keysight EDUX1052A UI.
+- *
+- * Exposes `window.OscilloscopeAPI` so any backend (WebSocket, REST poller,
+- * Electron IPC, PyWebView, etc.) can push waveforms, measurements, DVM values,
+- * softkey menus, and channel/timebase/trigger state, while listening to every
+- * physical button press, softkey click, and rotary knob turn/push.
++ * Frontend integration bridge for the ESP32 Scope.
++ * DIFF: live capture, firmware packet conversion, measurements, and automatic
++ * connection to the laptop backend. Existing public API methods are retained.
+  */
+ (function (global) {
+   "use strict";
+ 
++  // DIFF: meaningful defaults for one real ADC channel and a 100 Hz test signal.
+   const DEFAULT_STATE = {
+     running: true,
++    singlePending: false,
+     acqMode: "Auto",
+     timebase: {
+-      scaleText: "200.0µs/",
+-      scaleSecPerDiv: 200e-6,
++      scaleText: "2.00ms/",
++      scaleSecPerDiv: 2e-3,
+       positionText: "0.0s",
+       positionSec: 0,
+       fine: false
+@@ -22,15 +21,15 @@
+     channels: {
+       1: {
+         enabled: true,
+-        scaleText: "500mV/",
+-        voltsPerDiv: 0.5,
+-        offsetDiv: 0,
++        scaleText: "1.00V/",
++        voltsPerDiv: 1,
++        offsetDiv: -1.5,
+         fine: false,
+         coupling: "DC",
+         color: "#f2e84b"
+       },
+       2: {
+-        enabled: true,
++        enabled: false,
+         scaleText: "500mV/",
+         voltsPerDiv: 0.5,
+         offsetDiv: -0.65,
+@@ -39,47 +38,57 @@
+         color: "#28e03b"
+       }
+     },
+-    math: {
+-      enabled: false
+-    },
++    math: { enabled: false },
+     trigger: {
+       source: "1",
+       edge: "rising",
+-      levelText: "-20.0mV",
+-      levelVolts: -0.02
++      levelText: "1.65V",
++      levelVolts: 1.65
+     },
+     dvm: {
+       visible: true,
+       transparent: false,
+-      digits: "1.00",
++      digits: "--",
+       modeLabel: "Frequency",
+-      unit: "kHz",
++      unit: "Hz",
+       subLabel: "Frequency:",
+-      subValue: "999.98Hz",
+-      miniDigits: "1.00",
++      subValue: "--",
++      miniDigits: "--",
+       miniTopUnit: "Hz",
+-      miniBottomUnit: "k"
++      miniBottomUnit: ""
+     },
+     measurements: [
+-      { name: "Freq(1):", value: "1.0001kHz" },
+-      { name: "Pk-Pk(1):", value: "2.59V" },
+-      { name: "Phase(1→2):", value: "91.79°" }
++      { name: "Freq(1):", value: "--" },
++      { name: "Pk-Pk(1):", value: "--" },
++      { name: "RMS(1):", value: "--" },
++      { name: "Avg(1):", value: "--" }
+     ],
+     softkeys: {
+       title: "Analyze",
+       items: [
+         { label: "Features", value: "DVM", active: true, icon: "dvm" },
+-        { label: "Source", value: "1", active: false },
+-        { label: "Mode", value: "Frequency", active: false, icon: "cycle" },
++        { label: "Source", value: "1", disabled: true },
++        { label: "Mode", value: "Frequency", icon: "cycle" },
+         { label: "Transparent", checkbox: true, checked: false },
+         { label: "Auto Range", checkbox: true, checked: false, disabled: true },
+         { empty: true }
+       ]
+     },
+-    waveforms: {
+-      ch1: null, // Optional array of normalized/volt samples; null uses built-in photo preview
+-      ch2: null,
+-      math: null
++    // DIFF: no synthetic waveforms or measurements in live mode.
++    waveforms: { ch1: null, ch2: null, math: null },
++    capture: null,
++    connection: {
++      browserConnected: false,
++      deviceConnected: false,
++      receiving: false,
++      device: null,
++      framesReceived: 0,
++      rejectedFrames: 0,
++      lastFrameAt: null,
++      lastFrame: null,
++      lastError: "",
++      endpoint: "",
++      gapFrames: 0
+     }
+   };
+ 
+@@ -90,13 +99,13 @@
+   function deepMerge(target, source) {
+     if (!source || typeof source !== "object") return target;
+     for (const key of Object.keys(source)) {
++      // DIFF: do not merge object prototype keys received from a socket.
++      if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+       const val = source[key];
+       if (Array.isArray(val)) {
+         target[key] = val.slice();
+-      } else if (val && typeof val === "object" && !Array.isArray(val)) {
+-        if (!target[key] || typeof target[key] !== "object") {
+-          target[key] = {};
+-        }
++      } else if (val && typeof val === "object") {
++        if (!target[key] || typeof target[key] !== "object") target[key] = {};
+         deepMerge(target[key], val);
+       } else {
+         target[key] = val;
+@@ -109,43 +118,291 @@
+   const stateListeners = new Set();
+   const eventListeners = new Set();
+   let ws = null;
++  let reconnectTimer = null;
++  let desiredUrl = null;
++  let latestCapture = null;
+ 
+   function notifyState() {
+     for (const fn of stateListeners) {
++      try { fn(state); }
++      catch (err) { console.error("[OscilloscopeAPI] state listener error:", err); }
++    }
++  }
++
++  // DIFF: measurements use the received samples and their provided timebase,
++  // not the preexisting demonstration values.
++  function measure(values, times) {
++    let min = Infinity;
++    let max = -Infinity;
++    let sum = 0;
++    let sumSquares = 0;
++    for (const v of values) {
++      min = Math.min(min, v);
++      max = Math.max(max, v);
++      sum += v;
++      sumSquares += v * v;
++    }
++    const vpp = max - min;
++    const edges = [];
++    const low = min + vpp * 0.3;
++    const high = min + vpp * 0.7;
++    let armed = false;
++
++    if (vpp > 0.05) {
++      for (let i = 0; i < values.length; i++) {
++        if (values[i] <= low) armed = true;
++        if (armed && values[i] >= high && i > 0) {
++          const dv = values[i] - values[i - 1];
++          const fraction = dv > 0 ? Math.max(0, Math.min(1, (high - values[i - 1]) / dv)) : 1;
++          edges.push(times[i - 1] + fraction * (times[i] - times[i - 1]));
++          armed = false;
++        }
++      }
++    }
++
++    let frequency = null;
++    if (edges.length >= 2) {
++      const periods = edges.slice(1).map((edge, i) => edge - edges[i]);
++      const mean = periods.reduce((total, period) => total + period, 0) / periods.length;
++      // Suppress obvious frequency estimates from strongly irregular edges.
++      if (mean > 0 && periods.every((period) => Math.abs(period - mean) <= mean * 0.3)) {
++        frequency = 1 / mean;
++      }
++    }
++    return {
++      min, max, vpp, frequency,
++      rms: Math.sqrt(sumSquares / values.length),
++      average: sum / values.length
++    };
++  }
++
++  function voltage(v) {
++    return Number.isFinite(v) ? v.toFixed(3) + "V" : "--";
++  }
++  function freqParts(hz) {
++    if (!Number.isFinite(hz)) return ["--", "Hz"];
++    return hz >= 1000 ? [(hz / 1000).toFixed(3), "kHz"] : [hz.toFixed(2), "Hz"];
++  }
++  function frequencyText(hz) {
++    const [digits, unit] = freqParts(hz);
++    return digits === "--" ? "--" : digits + unit;
++  }
++
++  const DVM_MODES = ["Frequency", "Pk-Pk", "RMS", "Average", "Minimum", "Maximum"];
++
++  function updateDvmForCapture(capture) {
++    const m = capture?.metrics;
++    const mode = DVM_MODES.includes(state.dvm.modeLabel) ? state.dvm.modeLabel : "Frequency";
++    let digits = "--";
++    let unit = "V";
++    if (mode === "Frequency") {
++      [digits, unit] = freqParts(m?.frequency);
++    } else {
++      const key = { "Pk-Pk": "vpp", RMS: "rms", Average: "average", Minimum: "min", Maximum: "max" }[mode];
++      if (m && Number.isFinite(m[key])) digits = m[key].toFixed(3);
++    }
++    Object.assign(state.dvm, {
++      modeLabel: mode,
++      digits,
++      unit,
++      subLabel: "Frequency:",
++      subValue: frequencyText(m?.frequency),
++      miniDigits: digits,
++      miniTopUnit: unit,
++      miniBottomUnit: ""
++    });
++    if (state.softkeys.items[2]?.label === "Mode") state.softkeys.items[2].value = mode;
++  }
++
++  function applyCapture(capture) {
++    if (!capture) return;
++    state.capture = capture;
++    state.waveforms.ch1 = capture.values;
++    state.waveforms.ch2 = null;
++    state.waveforms.math = null;
++    state.measurements = [
++      { name: "Freq(1):", value: frequencyText(capture.metrics.frequency) },
++      { name: "Pk-Pk(1):", value: voltage(capture.metrics.vpp) },
++      { name: "RMS(1):", value: voltage(capture.metrics.rms) },
++      { name: "Avg(1):", value: voltage(capture.metrics.average) }
++    ];
++    updateDvmForCapture(capture);
++  }
++
++  // DIFF: firmware t[] is microseconds, v[] is calibrated input millivolts.
++  // Do not multiply the voltage divider gain again in the browser.
++  function acceptScopeFrame(message) {
++    const f = message.payload;
++    if (!f || f.channel !== 1 || !Array.isArray(f.t) || !Array.isArray(f.v) ||
++        f.t.length < 2 || f.t.length !== f.v.length || f.sample_count !== f.v.length ||
++        !f.t.every((t, i) => Number.isFinite(t) && (i === 0 || t > f.t[i - 1])) ||
++        !f.v.every(Number.isFinite)) return;
++    const origin = f.t[0];
++    const times = f.t.map((t) => (t - origin) / 1e6);
++    const values = f.v.map((mv) => mv / 1000);
++
++    const before = latestCapture;
++    if (before && before.device === f.device && before.streamId === f.stream_id &&
++        f.frame > before.frame + 1) {
++      state.connection.gapFrames += f.frame - before.frame - 1;
++    }
++
++    latestCapture = {
++      device: f.device,
++      frame: f.frame,
++      streamId: f.stream_id,
++      frameStartUs: f.frame_start_us,
++      sampleRate: f.sample_rate,
++      observedRate: f.observed_sample_rate,
++      timing: f.timing,
++      receivedAt: message.receivedAt,
++      times,
++      values,
++      raw: Array.isArray(f.raw) ? f.raw.slice() : null,
++      metrics: measure(values, times)
++    };
++
++    Object.assign(state.connection, {
++      deviceConnected: true,
++      receiving: true,
++      device: f.device,
++      lastFrameAt: message.receivedAt,
++      framesReceived: message.framesReceived ?? state.connection.framesReceived,
++      rejectedFrames: message.rejectedFrames ?? state.connection.rejectedFrames,
++      lastError: "",
++      lastFrame: {
++        frame: f.frame, stream_id: f.stream_id, sample_count: f.sample_count,
++        sample_rate: f.sample_rate, observed_sample_rate: f.observed_sample_rate,
++        dma_overflows: f.dma_overflows, queue_drops: f.queue_drops, send_failures: f.send_failures
++      }
++    });
++
++    // DIFF: preserve the displayed capture while STOP is active; Single
++    // acquires exactly the next delivered frame and then freezes again.
++    if (state.running || state.singlePending) {
++      applyCapture(latestCapture);
++      if (state.singlePending) {
++        state.singlePending = false;
++        state.running = false;
++      }
++    }
++    notifyState();
++  }
++
++  // DIFF: open a persistent browser WebSocket with automatic reconnection.
++  function openSocket(url) {
++    clearTimeout(reconnectTimer);
++    const previous = ws;
++    ws = null;
++    if (previous) previous.close();
++    let socket;
++    try { socket = new WebSocket(url); }
++    catch (err) {
++      state.connection.lastError = String(err.message);
++      notifyState();
++      return null;
++    }
++    ws = socket;
++    state.connection.endpoint = url;
++    state.connection.browserConnected = false;
++    state.connection.deviceConnected = false;
++    state.connection.receiving = false;
++
++    socket.addEventListener("open", () => {
++      if (ws !== socket) return;
++      state.connection.browserConnected = true;
++      state.connection.lastError = "";
++      notifyState();
++    });
++    socket.addEventListener("close", () => {
++      if (ws !== socket) return;
++      state.connection.browserConnected = false;
++      state.connection.deviceConnected = false;
++      state.connection.receiving = false;
++      notifyState();
++      if (desiredUrl === url) {
++        reconnectTimer = setTimeout(() => {
++          if (desiredUrl === url && ws === socket) openSocket(url);
++        }, 1500);
++      }
++    });
++    socket.addEventListener("error", () => {
++      if (ws !== socket) return;
++      state.connection.lastError = "WebSocket connection failed";
++      notifyState();
++    });
++    socket.addEventListener("message", (msg) => {
++      if (ws !== socket) return;
+       try {
+-        fn(state);
++        const data = JSON.parse(msg.data);
++        if (!data || typeof data !== "object") return;
++        switch (data.type) {
++          case "scope_frame":
++            acceptScopeFrame(data);
++            break;
++          case "bridge_status":
++            if (data.payload && typeof data.payload === "object") {
++              Object.assign(state.connection, data.payload, { browserConnected: true });
++              notifyState();
++            }
++            break;
++          case "state":
++            api.setState(data.payload || data.state || {});
++            break;
++          case "waveforms":
++            api.setWaveforms(data.payload || data.waveforms || data);
++            break;
++          case "measurements":
++            api.setMeasurements(data.payload || data.measurements || []);
++            break;
++          case "dvm":
++            api.setDvm(data.payload || data.dvm || {});
++            break;
++          case "softkeys":
++            api.setSoftkeys(data.title, data.items);
++            break;
++          default:
++            if (data.state) api.setState(data.state);
++        }
+       } catch (err) {
+-        console.error("[OscilloscopeAPI] state listener error:", err);
+-      }
+-    }
++        console.error("[OscilloscopeAPI] invalid WS message:", err);
++      }
++    });
++    notifyState();
++    return socket;
+   }
+ 
+   const api = {
+-    getState() {
+-      return deepClone(state);
+-    },
+-
+-    getStateRef() {
+-      return state;
+-    },
++    getState() { return deepClone(state); },
++    getStateRef() { return state; },
+ 
+     setState(partial) {
++      // DIFF: resuming uses the most recent real frame, rather than a demo.
++      const wasRunning = state.running;
+       deepMerge(state, partial);
++      if (!wasRunning && state.running) {
++        state.singlePending = false;
++        applyCapture(latestCapture);
++      }
+       notifyState();
+     },
+ 
+     resetState() {
++      // DIFF: keep the network connection and newest real capture on reset.
++      const connection = state.connection;
+       const fresh = deepClone(DEFAULT_STATE);
+-      for (const key of Object.keys(state)) {
+-        delete state[key];
+-      }
+-      Object.assign(state, fresh);
++      for (const key of Object.keys(state)) delete state[key];
++      Object.assign(state, fresh, { connection });
++      applyCapture(latestCapture);
+       notifyState();
+     },
+ 
+     setWaveforms(waveforms) {
+-      if (!waveforms || typeof waveforms !== "object") return;
+-      if ("ch1" in waveforms) state.waveforms.ch1 = waveforms.ch1;
++      if (!waveforms || typeof waveforms !== "object" || !state.running) return;
++      if ("ch1" in waveforms) {
++        state.capture = null;
++        state.waveforms.ch1 = waveforms.ch1;
++      }
+       if ("ch2" in waveforms) state.waveforms.ch2 = waveforms.ch2;
+       if ("math" in waveforms) state.waveforms.math = waveforms.math;
+       notifyState();
+@@ -156,99 +413,99 @@
+       state.measurements = list.slice(0, 4);
+       notifyState();
+     },
+-
+     setDvm(dvmState) {
+       if (!dvmState || typeof dvmState !== "object") return;
+       deepMerge(state.dvm, dvmState);
+       notifyState();
+     },
+-
+     setSoftkeys(title, items) {
+       if (typeof title === "string") state.softkeys.title = title;
+       if (Array.isArray(items)) state.softkeys.items = items.slice(0, 6);
+       notifyState();
+     },
+ 
++    // DIFF: useful local controls for the single-channel receiver.
++    captureNext() {
++      state.running = false;
++      state.singlePending = true;
++      notifyState();
++    },
++    cycleDvmMode() {
++      state.dvm.modeLabel = DVM_MODES[(DVM_MODES.indexOf(state.dvm.modeLabel) + 1) % DVM_MODES.length];
++      updateDvmForCapture(state.capture);
++      notifyState();
++    },
++    downloadCapture() {
++      const c = state.capture;
++      if (!c) return false;
++      const columns = c.raw ? "time_us,voltage_v,raw_adc" : "time_us,voltage_v";
++      const rows = c.values.map((v, i) => {
++        const row = (c.times[i] * 1e6).toFixed(3) + "," + v.toFixed(6);
++        return c.raw ? row + "," + c.raw[i] : row;
++      });
++      const blob = new Blob([columns + "\n" + rows.join("\n") + "\n"], { type: "text/csv;charset=utf-8" });
++      const href = URL.createObjectURL(blob);
++      const link = document.createElement("a");
++      link.href = href;
++      link.download = "esp32-capture-" + c.frame + ".csv";
++      document.body.appendChild(link);
++      link.click();
++      link.remove();
++      setTimeout(() => URL.revokeObjectURL(href), 1000);
++      return true;
++    },
++
+     onStateChange(fn) {
+-      if (typeof fn === "function") {
+-        stateListeners.add(fn);
+-        return () => stateListeners.delete(fn);
+-      }
+-      return () => {};
+-    },
+-
++      if (typeof fn !== "function") return () => {};
++      stateListeners.add(fn);
++      return () => stateListeners.delete(fn);
++    },
+     onEvent(fn) {
+-      if (typeof fn === "function") {
+-        eventListeners.add(fn);
+-        return () => eventListeners.delete(fn);
+-      }
+-      return () => {};
++      if (typeof fn !== "function") return () => {};
++      eventListeners.add(fn);
++      return () => eventListeners.delete(fn);
+     },
+ 
+     emit(event) {
+       const payload = Object.assign({ timestamp: Date.now() }, event);
+       for (const fn of eventListeners) {
+-        try {
+-          fn(payload);
+-        } catch (err) {
+-          console.error("[OscilloscopeAPI] event listener error:", err);
+-        }
++        try { fn(payload); }
++        catch (err) { console.error("[OscilloscopeAPI] event listener error:", err); }
+       }
+       if (ws && ws.readyState === WebSocket.OPEN) {
+-        try {
+-          ws.send(JSON.stringify({ type: "ui_event", event: payload }));
+-        } catch (err) {
+-          console.error("[OscilloscopeAPI] WebSocket send error:", err);
+-        }
++        try { ws.send(JSON.stringify({ type: "ui_event", event: payload })); }
++        catch (err) { console.error("[OscilloscopeAPI] WebSocket send error:", err); }
+       }
+       global.dispatchEvent(new CustomEvent("oscilloscope:event", { detail: payload }));
+     },
+-
+     connectWebSocket(url) {
+       if (!url) return null;
+-      if (ws) {
+-        try { ws.close(); } catch (_) {}
+-      }
+-      ws = new WebSocket(url);
+-      ws.addEventListener("message", (msg) => {
+-        try {
+-          const data = JSON.parse(msg.data);
+-          if (!data || typeof data !== "object") return;
+-          switch (data.type) {
+-            case "state":
+-              api.setState(data.payload || data.state || {});
+-              break;
+-            case "waveforms":
+-              api.setWaveforms(data.payload || data.waveforms || data);
+-              break;
+-            case "measurements":
+-              api.setMeasurements(data.payload || data.measurements || []);
+-              break;
+-            case "dvm":
+-              api.setDvm(data.payload || data.dvm || {});
+-              break;
+-            case "softkeys":
+-              api.setSoftkeys(data.title, data.items);
+-              break;
+-            default:
+-              if (data.state) api.setState(data.state);
+-          }
+-        } catch (err) {
+-          console.error("[OscilloscopeAPI] invalid WS message:", err);
+-        }
+-      });
+-      return ws;
++      desiredUrl = url;
++      return openSocket(url);
++    },
++    disconnectWebSocket() {
++      desiredUrl = null;
++      clearTimeout(reconnectTimer);
++      if (ws) ws.close();
+     }
+   };
+ 
+   global.OscilloscopeAPI = api;
+ 
+-  // Auto-connect if ?ws=ws://... is present in URL
++  // DIFF: default to the same laptop URL, no hard-coded browser IP.
++  // The existing ?ws= override remains available for development.
+   try {
+     const params = new URLSearchParams(global.location.search);
+-    const wsUrl = params.get("ws");
+-    if (wsUrl) {
+-      api.connectWebSocket(wsUrl);
+-    }
+-  } catch (_) {}
++    const override = params.get("ws");
++    if (override) {
++      api.connectWebSocket(override);
++    } else if (global.location.protocol === "http:" || global.location.protocol === "https:") {
++      const protocol = global.location.protocol === "https:" ? "wss:" : "ws:";
++      api.connectWebSocket(protocol + "//" + global.location.host + "/ui");
++    } else {
++      state.connection.lastError = "Open the page through npm start / http://localhost:8082";
++    }
++  } catch (err) {
++    state.connection.lastError = String(err.message);
++  }
+ })(window);
+--- a/controls.js
++++ b/controls.js
+@@ -1,6 +1,6 @@
+ /**
+  * Front-Panel Controls, Rotary Knobs, Softkey Bindings, and Viewport Scaling
+- * for the Keysight EDUX1052A UI.
++ * DIFF: controls operate on the received ESP32 frame.
+  */
+ (function (global) {
+   "use strict";
+@@ -23,7 +23,10 @@
+     { text: "200.0µs/", val: 200e-6 },
+     { text: "500.0µs/", val: 500e-6 },
+     { text: "1.00ms/", val: 1e-3 },
+-    { text: "2.00ms/", val: 2e-3 }
++    { text: "2.00ms/", val: 2e-3 },
++    // DIFF: wider timebase for slow signals.
++    { text: "5.00ms/", val: 5e-3 },
++    { text: "10.0ms/", val: 10e-3 }
+   ];
+ 
+   function fitAssemblyToViewport() {
+@@ -69,16 +72,36 @@
+ 
+     if (!item || item.empty || item.disabled) return;
+ 
+-    // Built-in interactive preview behavior for the Analyze / DVM menu
++    // DIFF: one ADC channel, functional DVM controls.
+     if (item.label === "Transparent") {
+       const next = !item.checked;
+       item.checked = next;
+       api.setState({ dvm: { transparent: next } });
+-    } else if (item.label === "Source") {
+-      const nextSrc = item.value === "1" ? "2" : "1";
+-      item.value = nextSrc;
+-      api.setState({ softkeys: state.softkeys });
++    } else if (item.label === "Mode") {
++      api.cycleDvmMode();
++    } else if (item.label === "Features") {
++      api.setDvm({ visible: !state.dvm.visible });
+     }
++  }
++
++  // DIFF: fit the displayed voltage range and approximately two periods.
++  function autoScale() {
++    const c = api.getStateRef().capture;
++    if (!c) return;
++    const m = c.metrics;
++    const midpoint = (m.min + m.max) / 2;
++    const step = SCALE_STEPS.find((s) => s.val >= Math.max(0.05, m.vpp / 6, Math.abs(midpoint) / 3.5))
++      || SCALE_STEPS[SCALE_STEPS.length - 1];
++    const span = c.times[c.times.length - 1] - c.times[0];
++    const preferred = (m.frequency ? Math.min(span, 2 / m.frequency) : span) / 10;
++    const horizontal = TIMEBASE_STEPS.reduce((best, s) =>
++      Math.abs(s.val - preferred) < Math.abs(best.val - preferred) ? s : best);
++    api.setState({
++      channels: { 1: { enabled: true, voltsPerDiv: step.val, scaleText: step.text,
++        offsetDiv: Math.max(-3.5, Math.min(3.5, -midpoint / step.val)) } },
++      timebase: { scaleSecPerDiv: horizontal.val, scaleText: horizontal.text, positionSec: 0, positionText: "0.0s" },
++      trigger: { levelVolts: midpoint, levelText: formatVolts(midpoint) }
++    });
+   }
+ 
+   function handleButtonAction(control) {
+@@ -86,6 +109,16 @@
+ 
+     const state = api.getStateRef();
+     switch (control) {
++      // DIFF: frame freeze, one-shot, auto fit, and CSV export are browser-side.
++      case "single":
++        api.captureNext();
++        break;
++      case "auto-scale":
++        autoScale();
++        break;
++      case "save-usb":
++        api.downloadCapture();
++        break;
+       case "run-stop":
+         api.setState({ running: !state.running });
+         break;
+@@ -94,10 +127,12 @@
+         break;
+       case "ch2":
+       case "ch2-indicator":
+-        api.setState({ channels: { 2: { enabled: !state.channels[2].enabled } } });
++        // DIFF: CH2 is unavailable without a real second input.
++        if (state.waveforms.ch2) api.setState({ channels: { 2: { enabled: !state.channels[2].enabled } } });
+         break;
+       case "math":
+-        api.setState({ math: { enabled: !state.math.enabled } });
++        // DIFF: do not display invented math traces.
++        if (state.waveforms.math) api.setState({ math: { enabled: !state.math.enabled } });
+         break;
+       case "default-setup":
+         api.resetState();
+@@ -171,15 +206,21 @@
+       case "ch2-zero":
+         api.setState({ channels: { 2: { offsetDiv: 0 } } });
+         break;
+-      case "trig-50":
+-        api.setState({ trigger: { levelVolts: 0, levelText: "0.0mV" } });
+-        break;
++      // DIFF: use the actual captured voltage midpoint for the software trigger.
++      case "trig-50": {
++        const m = api.getStateRef().capture?.metrics;
++        const v = m ? (m.min + m.max) / 2 : 1.65;
++        api.setState({ trigger: { levelVolts: v, levelText: formatVolts(v) } });
++        break;
++      }
+     }
+   }
+ 
+   function bindKnobs() {
+     const knobs = document.querySelectorAll(".rotary-knob");
+     knobs.forEach((knob) => {
++      // DIFF: skip unavailable CH2 rotary controls.
++      if (knob.disabled) return;
+       let angle = 0;
+       const cap = knob.querySelector(".knob-cap");
+       const knobId = knob.dataset.knob;
+--- a/display.js
++++ b/display.js
+@@ -1,6 +1,6 @@
+ /**
+  * LCD Graticule, Waveform Canvas Renderer, and DOM Status Sync
+- * for the Keysight EDUX1052A UI.
++ * DIFF: actual sample timestamps and connection status for ESP32 Scope.
+  */
+ (function (global) {
+   "use strict";
+@@ -71,8 +71,8 @@
+     }
+     ctx.stroke();
+ 
+-    // Orange dashed trigger level & center horizontal position lines
+-    const trigOffsetDiv = -(state.trigger.levelVolts / (state.channels[1].voltsPerDiv || 0.5));
++    // DIFF: reference line uses the same vertical offset as the real trace.
++    const trigOffsetDiv = -state.channels[1].offsetDiv - state.trigger.levelVolts / (state.channels[1].voltsPerDiv || 1);
+     const trigY = midY + trigOffsetDiv * cellH;
+     const hPosDiv = -(state.timebase.positionSec / (state.timebase.scaleSecPerDiv || 200e-6));
+     const trigX = midX + hPosDiv * cellW;
+@@ -120,40 +120,53 @@
+     ctx.fillText(label, 6.5, clampedY + 0.5);
+   }
+ 
+-  function generatePhotoPreviewSamples(ch, state, count) {
+-    // 1 kHz sine wave at 200 us/div => 2 ms across 10 divisions => 2.0 full cycles
+-    const totalTime = state.timebase.scaleSecPerDiv * COLS;
+-    const freq = 1000;
+-    const phaseRad = ch === 2 ? (-91.79 * Math.PI) / 180 : 0;
+-    const vPeak = ch === 1 ? 1.295 : 1.05;
+-    const samples = new Array(count);
+-
+-    for (let i = 0; i < count; i++) {
+-      const t = (i / (count - 1) - 0.5) * totalTime - state.timebase.positionSec;
+-      samples[i] = vPeak * Math.sin(2 * Math.PI * freq * t + phaseRad);
+-    }
+-    return samples;
+-  }
+-
+-  function drawWaveform(samples, voltsPerDiv, offsetDiv, color, w, h) {
++  // DIFF: timebase in seconds/div; rising-edge alignment is display-only.
++  function captureWindow(state) {
++    const c = state.capture;
++    if (!c || c.times.length < 2) return null;
++    const times = c.times;
++    const values = c.values;
++    const span = state.timebase.scaleSecPerDiv * COLS;
++    const center = (times[0] + times[times.length - 1]) / 2;
++    let anchor = center;
++    let nearest = Infinity;
++    const level = state.trigger.levelVolts;
++    for (let i = 1; i < values.length; i++) {
++      if (values[i - 1] < level && values[i] >= level) {
++        const frac = (level - values[i - 1]) / (values[i] - values[i - 1]);
++        const edge = times[i - 1] + frac * (times[i] - times[i - 1]);
++        const distance = Math.abs(edge - center);
++        if (distance < nearest) {
++          nearest = distance;
++          anchor = edge;
++        }
++      }
++    }
++    return { start: anchor + state.timebase.positionSec - span / 2, span };
++  }
++
++  // DIFF: render received data at its true time and voltage coordinates.
++  // Uncaptured areas remain empty. Never generate a synthetic waveform.
++  function drawWaveform(samples, voltsPerDiv, offsetDiv, color, w, h, times, timeWindow) {
+     if (!samples || samples.length < 2) return;
+     const cellH = h / ROWS;
+     const zeroY = h / 2 - offsetDiv * cellH;
+-
+     ctx.save();
++    ctx.beginPath();
++    ctx.rect(0, 0, w, h);
++    ctx.clip();
+     ctx.strokeStyle = color;
+     ctx.lineWidth = 2;
+     ctx.lineJoin = "round";
+     ctx.lineCap = "round";
+     ctx.shadowColor = color;
+-    ctx.shadowBlur = 5;
+-
+-    ctx.beginPath();
+-    const len = samples.length;
+-    for (let i = 0; i < len; i++) {
+-      const x = (i / (len - 1)) * w;
+-      const divY = samples[i] / (voltsPerDiv || 0.5);
+-      const y = zeroY - divY * cellH;
++    ctx.shadowBlur = 3;
++    ctx.beginPath();
++    for (let i = 0; i < samples.length; i++) {
++      const x = times && timeWindow
++        ? (times[i] - timeWindow.start) / timeWindow.span * w
++        : i / (samples.length - 1) * w;
++      const y = zeroY - samples[i] / (voltsPerDiv || 1) * cellH;
+       if (i === 0) ctx.moveTo(x, y);
+       else ctx.lineTo(x, y);
+     }
+@@ -167,31 +180,21 @@
+     const w = canvas.width;
+     const h = canvas.height;
+     if (!w || !h) return;
+-
+     const state = api.getStateRef();
+     drawGraticule(w, h, state);
+-
+     const cellH = h / ROWS;
+-    const sampleCount = Math.max(320, Math.round(w));
+-
+-    // Draw CH2 first so CH1 overlaps cleanly as in the photo
+-    if (state.channels[2].enabled) {
+-      const ch2Samples = state.waveforms.ch2 || generatePhotoPreviewSamples(2, state, sampleCount);
+-      drawWaveform(ch2Samples, state.channels[2].voltsPerDiv, state.channels[2].offsetDiv, state.channels[2].color, w, h);
++    const c = state.capture;
++    if (state.channels[2].enabled && state.waveforms.ch2) {
++      drawWaveform(state.waveforms.ch2, state.channels[2].voltsPerDiv, state.channels[2].offsetDiv, state.channels[2].color, w, h);
+       drawChannelMarker(h / 2 - state.channels[2].offsetDiv * cellH, "2", state.channels[2].color);
+     }
+-
+     if (state.channels[1].enabled) {
+-      const ch1Samples = state.waveforms.ch1 || generatePhotoPreviewSamples(1, state, sampleCount);
+-      drawWaveform(ch1Samples, state.channels[1].voltsPerDiv, state.channels[1].offsetDiv, state.channels[1].color, w, h);
++      drawWaveform(state.waveforms.ch1, state.channels[1].voltsPerDiv, state.channels[1].offsetDiv,
++        state.channels[1].color, w, h, c?.times, captureWindow(state));
+       drawChannelMarker(h / 2 - state.channels[1].offsetDiv * cellH, "1", state.channels[1].color);
+     }
+-
+-    if (state.math.enabled) {
+-      const ch1 = state.waveforms.ch1 || generatePhotoPreviewSamples(1, state, sampleCount);
+-      const ch2 = state.waveforms.ch2 || generatePhotoPreviewSamples(2, state, sampleCount);
+-      const mathSamples = state.waveforms.math || ch1.map((v, i) => v - (ch2[i] || 0));
+-      drawWaveform(mathSamples, state.channels[1].voltsPerDiv, 0, "#df4dff", w, h);
++    if (state.math.enabled && state.waveforms.math) {
++      drawWaveform(state.waveforms.math, state.channels[1].voltsPerDiv, 0, "#df4dff", w, h);
+     }
+   }
+ 
+@@ -221,7 +224,8 @@
+ 
+     if (hpos) hpos.textContent = state.timebase.positionText;
+     if (tscale) tscale.innerHTML = formatValueWithUnit(state.timebase.scaleText);
+-    if (acq) acq.textContent = state.running ? state.acqMode : "Stop";
++    // DIFF: Single waits for the next incoming frame.
++    if (acq) acq.textContent = state.singlePending ? "Single" : state.running ? state.acqMode : "Stop";
+     if (trigSrc) trigSrc.textContent = state.trigger.source;
+     if (trigLvl) trigLvl.innerHTML = formatValueWithUnit(state.trigger.levelText);
+ 
+@@ -238,10 +242,51 @@
+     setText("dvm-digits", state.dvm.digits);
+     setText("dvm-mode-label", state.dvm.modeLabel);
+     setText("dvm-unit", state.dvm.unit);
++    // DIFF: measurements and network state reflect received samples only.
++    setText("dvm-sub-label", state.dvm.subLabel);
+     setText("dvm-sub-val", state.dvm.subValue);
+     setText("bm-mini-digits", state.dvm.miniDigits);
+     setText("bm-mini-top", state.dvm.miniTopUnit);
+     setText("bm-mini-bot", state.dvm.miniBottomUnit);
++
++    // DIFF: differentiate server connection, device connection, stale data and local pause.
++    const link = state.connection;
++    const status = document.getElementById("scope-link-state");
++    if (status) {
++      let label;
++      let kind;
++      if (!link.browserConnected) { label = "SERVER OFFLINE"; kind = "offline"; }
++      else if (!link.deviceConnected) { label = "WAITING FOR ESP32"; kind = "waiting"; }
++      else if (!link.receiving) { label = "NO RECENT DATA"; kind = "waiting"; }
++      else if (state.singlePending) { label = "SINGLE ARMED"; kind = "waiting"; }
++      else if (!state.running) { label = "DISPLAY PAUSED"; kind = "waiting"; }
++      else { label = "LIVE"; kind = "live"; }
++      status.textContent = label;
++      status.dataset.state = kind;
++      if ((!link.receiving || !link.browserConnected) && state.capture) {
++        status.textContent += " · LAST CAPTURE";
++      }
++    }
++    const last = link.lastFrame;
++    const capture = state.capture;
++    const rate = capture?.sampleRate;
++    const observed = capture?.observedRate;
++    const formatRate = (v) => Number.isFinite(v) && v > 0 ? (v / 1000).toFixed(2) + " kS/s" : "--";
++    setText("scope-device", link.device || capture?.device || "—");
++    setText("scope-rate", "Nominal " + formatRate(rate) + " · observed " + formatRate(observed));
++    setText("scope-frame-info", capture ? "Frame " + capture.frame + " · " + capture.values.length + " samples" : "No capture");
++    setText("scope-loss", "RX " + link.framesReceived + " · rejected " + link.rejectedFrames +
++      " · gaps " + link.gapFrames + " · DMA " + (last?.dma_overflows ?? "—") +
++      " · queue " + (last?.queue_drops ?? "—") + " · send " + (last?.send_failures ?? "—"));
++    const error = document.getElementById("scope-last-error");
++    if (error) {
++      error.textContent = link.lastError || "";
++      error.hidden = !link.lastError;
++    }
++    const save = document.querySelector('[data-control="save-usb"]');
++    if (save) save.disabled = !capture;
++    const autoscale = document.querySelector('[data-control="auto-scale"]');
++    if (autoscale) autoscale.disabled = !capture;
+ 
+     // Softkey Menu
+     setText("lcd-menu-title", state.softkeys.title);
+@@ -308,8 +353,15 @@
+     renderCanvas();
+   }
+ 
++  // DIFF: coalesce rapid frames to one browser paint.
++  let paintPending = false;
+   api.onStateChange(() => {
+-    updateAll();
++    if (paintPending) return;
++    paintPending = true;
++    global.requestAnimationFrame(() => {
++      paintPending = false;
++      updateAll();
++    });
+   });
+ 
+   global.addEventListener("resize", renderCanvas);
+--- /dev/null
++++ b/package.json
+@@ -0,0 +1,15 @@
++{
++  "name": "esp32-scope",
++  "version": "1.1.0",
++  "private": true,
++  "description": "LAN oscilloscope receiver for ESP32 ADC + DMA and the existing web frontend",
++  "scripts": {
++    "start": "node server.js"
++  },
++  "engines": {
++    "node": ">=20"
++  },
++  "dependencies": {
++    "ws": "^8.23.4"
++  }
++}
+--- /dev/null
++++ b/server.js
+@@ -0,0 +1,321 @@
++"use strict";
++
++// DIFF: new backend. One HTTP server serves the UI and two raw WebSocket endpoints.
++const http = require("node:http");
++const fs = require("node:fs");
++const path = require("node:path");
++const os = require("node:os");
++const { WebSocketServer, WebSocket } = require("ws");
++
++// DIFF: network settings. Keep these in sync with the firmware.
++const HOST = process.env.SCOPE_HOST || "0.0.0.0";
++const PORT = Number(process.env.SCOPE_PORT || 8082);
++const ESP_PATH = "/esp32";
++const UI_PATH = "/ui";
++const MAX_SAMPLES = 8192;
++const MAX_PAYLOAD = 256 * 1024;
++const STALE_AFTER_MS = 2500;
++const MAX_UI_BACKLOG = 512 * 1024;
++
++if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
++  throw new Error("SCOPE_PORT must be an integer from 1 to 65535");
++}
++
++const staticFiles = new Map([
++  ["/", ["index.html", "text/html; charset=utf-8"]],
++  ["/index.html", ["index.html", "text/html; charset=utf-8"]],
++  ["/styles.css", ["styles.css", "text/css; charset=utf-8"]],
++  ["/oscilloscope-api.js", ["oscilloscope-api.js", "text/javascript; charset=utf-8"]],
++  ["/display.js", ["display.js", "text/javascript; charset=utf-8"]],
++  ["/controls.js", ["controls.js", "text/javascript; charset=utf-8"]]
++]);
++
++const espServer = new WebSocketServer({
++  noServer: true,
++  maxPayload: MAX_PAYLOAD,
++  perMessageDeflate: false
++});
++const uiServer = new WebSocketServer({
++  noServer: true,
++  maxPayload: 16 * 1024,
++  perMessageDeflate: false
++});
++
++let activeEsp = null;
++let latestFrame = null;
++let lastFrameAt = null;
++let framesReceived = 0;
++let rejectedFrames = 0;
++let lastError = "";
++let nextFrameId = 0;
++
++// DIFF: preserve the firmware fields and reject malformed arrays/coordinates.
++function validateFrame(input) {
++  const integer = (v, min = 0, max = Number.MAX_SAFE_INTEGER) =>
++    Number.isSafeInteger(v) && v >= min && v <= max;
++  const rate = (v) => typeof v === "number" && Number.isFinite(v) && v > 0 && v <= 1e7;
++  const optionalInt = (key) => {
++    if (input[key] == null) return null;
++    if (!integer(input[key])) throw new Error("Invalid " + key);
++    return input[key];
++  };
++
++  if (!input || typeof input !== "object" || Array.isArray(input)) {
++    throw new Error("Expected a JSON object");
++  }
++  if (typeof input.device !== "string" || !input.device.trim() || input.device.length > 80) {
++    throw new Error("Invalid device");
++  }
++  if (input.channel !== 1) throw new Error("Only channel 1 is supported");
++  if (!integer(input.frame)) throw new Error("Invalid frame number");
++  const n = input.sample_count;
++  if (!integer(n, 2, MAX_SAMPLES)) throw new Error("Invalid sample_count");
++  if (!rate(input.sample_rate)) throw new Error("Invalid sample_rate");
++  if (!Array.isArray(input.t) || !Array.isArray(input.v) ||
++      input.t.length !== n || input.v.length !== n) {
++    throw new Error("t and v must have sample_count entries");
++  }
++  let previous = -Infinity;
++  for (let i = 0; i < n; i++) {
++    if (!integer(input.t[i], 0, 1e9) || input.t[i] <= previous) {
++      throw new Error("t must increase strictly (microseconds)");
++    }
++    if (typeof input.v[i] !== "number" || !Number.isFinite(input.v[i]) ||
++        Math.abs(input.v[i]) > 1e6) {
++      throw new Error("Invalid voltage in v (millivolts)");
++    }
++    previous = input.t[i];
++  }
++  if (input.raw != null && (!Array.isArray(input.raw) ||
++      input.raw.length !== n || !input.raw.every((v) => integer(v, 0, 4095)))) {
++    throw new Error("raw must contain sample_count 12-bit ADC values");
++  }
++  if (input.sample_rate_target != null && !rate(input.sample_rate_target)) {
++    throw new Error("Invalid sample_rate_target");
++  }
++  if (input.observed_sample_rate != null && input.observed_sample_rate !== 0 &&
++      !rate(input.observed_sample_rate)) {
++    throw new Error("Invalid observed_sample_rate");
++  }
++
++  const frame = {
++    device: input.device,
++    mode: typeof input.mode === "string" ? input.mode.slice(0, 40) : "ADC",
++    channel: 1,
++    frame: input.frame,
++    stream_id: optionalInt("stream_id"),
++    frame_start_us: optionalInt("frame_start_us"),
++    sample_count: n,
++    sample_rate: input.sample_rate,
++    sample_rate_target: input.sample_rate_target ?? input.sample_rate,
++    observed_sample_rate: input.observed_sample_rate ?? null,
++    timing: input.timing === "nominal" ? "nominal" : "provided",
++    dma_overflows: optionalInt("dma_overflows"),
++    queue_drops: optionalInt("queue_drops"),
++    send_failures: optionalInt("send_failures"),
++    t: input.t,
++    v: input.v
++  };
++  if (input.raw != null) frame.raw = input.raw;
++  return frame;
++}
++
++// DIFF: status and latest frame are available to new browsers and /health.
++function getStatus() {
++  const connected = Boolean(activeEsp && activeEsp.readyState === WebSocket.OPEN);
++  return {
++    deviceConnected: connected,
++    receiving: connected && lastFrameAt !== null && Date.now() - lastFrameAt <= STALE_AFTER_MS,
++    device: latestFrame?.payload.device ?? null,
++    framesReceived,
++    rejectedFrames,
++    lastFrameAt,
++    lastError,
++    lastFrame: latestFrame ? {
++      frame: latestFrame.payload.frame,
++      stream_id: latestFrame.payload.stream_id,
++      sample_count: latestFrame.payload.sample_count,
++      sample_rate: latestFrame.payload.sample_rate,
++      observed_sample_rate: latestFrame.payload.observed_sample_rate,
++      dma_overflows: latestFrame.payload.dma_overflows,
++      queue_drops: latestFrame.payload.queue_drops,
++      send_failures: latestFrame.payload.send_failures
++    } : null
++  };
++}
++
++function send(ws, text) {
++  // A slow browser may skip frames; never block the acquisition pipeline.
++  if (ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > MAX_UI_BACKLOG) return;
++  ws.send(text, (err) => {
++    if (err && ws.readyState === WebSocket.OPEN) ws.terminate();
++  });
++}
++
++function broadcast(message) {
++  const json = JSON.stringify(message);
++  for (const client of uiServer.clients) send(client, json);
++}
++
++function broadcastStatus() {
++  broadcast({ type: "bridge_status", payload: getStatus() });
++}
++
++// DIFF: an ESP32 opens ws://LAPTOP_IP:8082/esp32 and pushes JSON text frames.
++espServer.on("connection", (ws, request) => {
++  ws.on("error", (err) => console.warn("[ESP32 socket]", err.message));
++  if (activeEsp && activeEsp.readyState === WebSocket.OPEN) {
++    ws.close(1008, "Only one acquisition device is supported");
++    return;
++  }
++
++  activeEsp = ws;
++  lastFrameAt = null;
++  latestFrame = null;
++  lastError = "";
++  console.log("[ESP32] connected:", request.socket.remoteAddress);
++  broadcastStatus();
++
++  ws.on("message", (data, isBinary) => {
++    if (activeEsp !== ws) return;
++    try {
++      if (isBinary) throw new Error("The ESP32 must send a JSON text frame");
++      const frame = validateFrame(JSON.parse(data.toString("utf8")));
++      lastFrameAt = Date.now();
++      framesReceived++;
++      lastError = "";
++      latestFrame = {
++        type: "scope_frame",
++        payload: frame,
++        receivedAt: lastFrameAt,
++        serverFrame: ++nextFrameId,
++        framesReceived,
++        rejectedFrames
++      };
++      if (framesReceived === 1 || framesReceived % 200 === 0) {
++        console.log("[ESP32]", frame.device, "| frames:", framesReceived,
++          "| requested/timebase:", frame.sample_rate, "S/s");
++      }
++      broadcast(latestFrame);
++    } catch (err) {
++      rejectedFrames++;
++      lastError = String(err.message).slice(0, 200);
++      if (rejectedFrames === 1 || rejectedFrames % 50 === 0) {
++        console.warn("[ESP32] rejected frame:", lastError);
++      }
++      broadcastStatus();
++    }
++  });
++
++  ws.on("close", () => {
++    if (activeEsp !== ws) return;
++    activeEsp = null;
++    console.log("[ESP32] disconnected");
++    broadcastStatus();
++  });
++});
++
++// DIFF: browser connections receive frames; UI controls are local. No commands
++// are forwarded to this firmware, because it does not implement remote control.
++uiServer.on("connection", (ws) => {
++  ws.on("error", (err) => console.warn("[UI socket]", err.message));
++  if (latestFrame) send(ws, JSON.stringify(latestFrame));
++  send(ws, JSON.stringify({ type: "bridge_status", payload: getStatus() }));
++  ws.on("message", () => { /* existing ui_event messages can be extended later */ });
++});
++
++// DIFF: expose only the intended static assets, plus a diagnostic endpoint.
++const server = http.createServer((req, res) => {
++  let pathname;
++  try {
++    pathname = new URL(req.url || "/", "http://localhost").pathname;
++  } catch {
++    res.writeHead(400);
++    return res.end("Invalid URL");
++  }
++  if (req.method !== "GET" && req.method !== "HEAD") {
++    res.writeHead(405, { Allow: "GET, HEAD" });
++    return res.end();
++  }
++  if (pathname === "/health") {
++    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
++    return res.end(req.method === "HEAD" ? undefined : JSON.stringify(getStatus(), null, 2));
++  }
++  const file = staticFiles.get(pathname);
++  if (!file) {
++    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
++    return res.end("Not found");
++  }
++  fs.readFile(path.join(__dirname, file[0]), (err, bytes) => {
++    if (err) {
++      res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
++      return res.end("File unavailable");
++    }
++    res.writeHead(200, {
++      "Content-Type": file[1],
++      "Cache-Control": "no-store",
++      "X-Content-Type-Options": "nosniff"
++    });
++    res.end(req.method === "HEAD" ? undefined : bytes);
++  });
++});
++
++server.on("upgrade", (req, socket, head) => {
++  socket.on("error", () => socket.destroy());
++  let pathname;
++  try {
++    pathname = new URL(req.url || "/", "http://localhost").pathname;
++  } catch {
++    return socket.destroy();
++  }
++  const target = pathname === ESP_PATH ? espServer : pathname === UI_PATH ? uiServer : null;
++  if (!target) {
++    socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
++    return;
++  }
++  // ws accepts the ESP32 client's offered "arduino" subprotocol automatically.
++  target.handleUpgrade(req, socket, head, (ws) => target.emit("connection", ws, req));
++});
++
++// DIFF: heartbeat closes disconnected sockets and periodic status detects stale data.
++function heartbeat() { this.isAlive = true; }
++for (const wss of [espServer, uiServer]) {
++  wss.on("connection", (ws) => {
++    ws.isAlive = true;
++    ws.on("pong", heartbeat);
++  });
++}
++const pulse = setInterval(() => {
++  for (const wss of [espServer, uiServer]) {
++    for (const ws of wss.clients) {
++      if (ws.readyState !== WebSocket.OPEN) continue;
++      if (!ws.isAlive) {
++        ws.terminate();
++        continue;
++      }
++      ws.isAlive = false;
++      ws.ping();
++    }
++  }
++}, 15000);
++const statusTimer = setInterval(broadcastStatus, 1000);
++pulse.unref();
++statusTimer.unref();
++
++server.on("error", (err) => {
++  console.error("[server]", err.message);
++  if (err.code === "EADDRINUSE") console.error("Port already used. Stop the other HTTP server first.");
++  process.exitCode = 1;
++});
++server.listen(PORT, HOST, () => {
++  console.log("Browser: http://localhost:" + PORT);
++  for (const addresses of Object.values(os.networkInterfaces())) {
++    for (const a of addresses || []) {
++      if (a.family === "IPv4" && !a.internal) {
++        console.log("LAN:", "http://" + a.address + ":" + PORT,
++          "| ESP32:", "ws://" + a.address + ":" + PORT + ESP_PATH);
++      }
++    }
++  }
++  console.log("Waiting for ESP32. Ctrl+C to stop.");
++});
+--- a/styles.css
++++ b/styles.css
+@@ -1479,3 +1479,65 @@
+   border: 1px solid #2d3036;
+   border-top: none;
+ }
++
++
++/* DIFF: hardware-specific identity and compact live network diagnostics. */
++.scope-brand {
++  display: flex;
++  align-items: center;
++  gap: 8px;
++  font-size: 21px;
++  font-weight: 800;
++  letter-spacing: -0.5px;
++  color: #f3f7fa;
++}
++.scope-brand-symbol {
++  display: grid;
++  place-items: center;
++  width: 29px;
++  height: 29px;
++  border: 1px solid #5bd5bf;
++  border-radius: 8px;
++  background: #153e38;
++  color: #89ebd9;
++  font-size: 25px;
++}
++.scope-brand-accent { color: #82e7d4; }
++.scope-header-mode {
++  padding-right: 0;
++  color: #abd7cf;
++  font-size: 11px;
++  font-weight: 700;
++  letter-spacing: .08em;
++}
++.scope-menu-brand { color: #82e7d4; justify-content: center; }
++.scope-menu-brand .lcd-brand-ks { color: #82e7d4; }
++.scope-network-status {
++  padding: 9px 22px;
++  background: #19262b;
++  border-top: 1px solid #40524f;
++  border-bottom: 1px solid #10171c;
++  color: #d4e2e6;
++  font-size: 12px;
++  font-variant-numeric: tabular-nums;
++}
++.scope-status-row, .scope-status-details {
++  display: flex;
++  align-items: center;
++  flex-wrap: wrap;
++  gap: 10px 22px;
++}
++.scope-status-details { margin-top: 5px; color: #9fb3ba; font-size: 11px; }
++#scope-link-state {
++  padding: 4px 8px;
++  border: 1px solid currentColor;
++  border-radius: 5px;
++  font-weight: 700;
++  letter-spacing: .04em;
++}
++#scope-link-state[data-state="live"] { color: #76efbc; }
++#scope-link-state[data-state="waiting"] { color: #ffda8a; }
++#scope-link-state[data-state="offline"] { color: #ff9f9f; }
++#scope-last-error { color: #ffb0a5; overflow-wrap: anywhere; max-width: 100%; }
++.scope-chassis button:disabled { opacity: .48; cursor: not-allowed; }
++.scope-chassis button:disabled:active { transform: none; }
+--- a/README.md
++++ b/README.md
+@@ -1,96 +1,314 @@
+-# Keysight EDUX1052A Oscilloscope UI
+-
+-A pixel-accurate, frontend-only web UI replicating the **Keysight EDUX1052A InfiniiVision Digital Storage Oscilloscope** (`50 MHz`, `1 GSa/s`) front panel, built to connect cleanly to any custom backend.
+-
+-## Features
+-
+-- **Authentic Front Panel**: Matte-black recessed LCD bezel, `KEYSIGHT EDUX1052A` / `MEGAZoom InfiniiVision` header, physical `Back` + 6 softkey buttons, and bottom BNC apron (`Gen Out`, `1`, `2`, `Ext Trig`, `Demo / Probe Comp`, USB port, and power switch).
+-- **High-DPI LCD Display**: 10×8 graticule with center crosshair sub-ticks, dashed trigger & horizontal reference lines, channel markers, phosphor-glow CH1 (yellow) and CH2 (green) waveforms, floating DVM overlay, `Analyze` softkey menu, and bottom measurement bar.
+-- **Interactive Controls**:
+-  - **Rotary Knobs**: Scroll with mouse wheel or click-and-drag vertically to turn; click to push (`Push Fine`, `Push Zero`, `Push to Select`, `Push for 50%`).
+-  - **Backlit Hardware Buttons**: `Run / Stop` (green/red), `1`, `2`, `Math`, `Intensity` LED, plus all `Measure`, `Horizontal`, `Vertical`, and `Trigger` controls.
+-- **Zero-Dependency Frontend**: Pure HTML, CSS, and vanilla JavaScript — ready for WebSocket, REST, Electron, or PyWebView backends.
+-
+-## Quick Start
+-
+-Open `index.html` directly in your browser, or serve the folder locally:
++# ESP32 Scope — اسیلوسکوپ تحت وب
++
++این پروژه رابط گرافیکی اسیلوسکوپ را روی لپ‌تاپ اجرا می‌کند و داده‌های واقعی برد **ESP32-D0WD-V3** را از طریق شبکه محلی نمایش می‌دهد. رابط قبلی HTML/CSS/JavaScript حفظ شده و یک سرور Node.js برای دریافت داده اضافه شده است.
++
++<!-- DIFF: بازنویسی راهنما برای اتصال واقعی ESP32 و روش اجرای پروژه. -->
++
++## ۱. معماری سیستم
++
++```text
++Signal / GPIO34
++       |
++       v
++ESP32 ADC1 + DMA (firmware)
++       |
++       | Wi-Fi / WebSocket / JSON
++       | ws://LAPTOP_IP:8082/esp32
++       v
++Laptop: Node.js server.js
++       |
++       | ws://LAPTOP_IP:8082/ui
++       v
++Browser: HTML + CSS + JS + Canvas
++```
++
++- برد به Wi-Fi معمولی (Station Mode) متصل می‌شود؛ Access Point ایجاد نمی‌کند.
++- سایت و سرور روی لپ‌تاپ اجرا می‌شوند، نه روی ESP32.
++- لپ‌تاپ و ESP32 باید در یک شبکه محلی باشند و ارتباط مستقیم بین آن‌ها مجاز باشد.
++- فعلاً یک کانال اندازه‌گیری (CH1 / ADC1 / GPIO34) و یک ESP32 پشتیبانی می‌شوند.
++- سرور به‌طور هم‌زمان HTTP و WebSocket را روی یک پورت ارائه می‌کند.
++- برای اجرای سایت پس از نصب وابستگی‌ها به اینترنت نیاز نیست. هیچ LCD، کانکتور BNC یا پراب آماده‌ای برای نمایش داده در مرورگر لازم نیست.
++
++## ۲. پیش‌نیازها
++
++| مورد | توضیح |
++| --- | --- |
++| سخت‌افزار | ESP32-D0WD-V3 و لپ‌تاپ Windows |
++| شبکه | مودم یا روتر مشترک (Wi-Fi 2.4 GHz برای ESP32 کلاسیک) |
++| نرم‌افزار لپ‌تاپ | Node.js نسخه 22 یا بالاتر پیشنهاد می‌شود (حداقل 20) و npm |
++| مرورگر | Chrome، Edge، Firefox یا مرورگر مدرن |
++| نرم‌افزار برد | Arduino IDE، بسته Espressif ESP32 سری 3.x و کتابخانه WebSockets از Markus Sattler |
++| وابستگی سرور | بسته npm به نام ws (نسخه تعریف‌شده در package.json) |
++
++دانلود رسمی Node.js: https://nodejs.org/
++
++کتابخانه WebSockets برای Arduino و پکیج ws برای Node.js **دو وابستگی مستقل** هستند. نصب npm روی لپ‌تاپ کتابخانه Arduino را نصب نمی‌کند. WiFi.h و هدرهای ADC و DMA همراه بسته مناسب برد ESP32 هستند.
++
++## ۳. اجرای سایت در ویندوز
++
++فایل ZIP را از حالت فشرده خارج کنید. در PowerShell وارد همان پوشه‌ای شوید که فایل package.json و server.js در آن قرار دارد:
+ 
+ ```powershell
+-python -m http.server 8080
+-```
+-
+-Then open `http://localhost:8080` in your browser.
+-
+-## Project Structure
+-
+-- `index.html` — Front-panel markup
+-- `styles.css` — Hardware chassis, LCD, knobs, backlit buttons, and BNC styling
+-- `oscilloscope-api.js` — `window.OscilloscopeAPI` bridge and optional WebSocket client
+-- `display.js` — High-DPI `<canvas>` waveform/graticule renderer and LCD DOM sync
+-- `controls.js` — Button, softkey, rotary knob, and responsive viewport scaling bindings
+-
+-## Backend Integration
+-
+-### JavaScript API (`window.OscilloscopeAPI`)
+-
+-Listen to all user interactions on the front panel:
++cd "C:\path\to\oscilloscope-esp32"
++node --version
++npm --version
++npm install
++npm start
++```
++
++مسیر نمونه را با مسیر واقعی پروژه جایگزین کنید. npm install معمولاً فقط بار اول یا پس از تغییر package.json لازم است. اگر PowerShell اجرای npm.ps1 را محدود کرده است، بدون تغییر سیاست امنیتی از npm.cmd استفاده کنید:
++
++```powershell
++npm.cmd install
++npm.cmd start
++```
++
++خروجی مورد انتظار پس از راه‌اندازی (IP نمونه):
++
++```text
++Browser: http://localhost:8082
++LAN: http://192.168.1.100:8082 | ESP32: ws://192.168.1.100:8082/esp32
++Waiting for ESP32. Ctrl+C to stop.
++```
++
++در مرورگر لپ‌تاپ وارد آدرس زیر شوید:
++
++```text
++http://localhost:8082
++```
++
++تا وقتی برد وصل نشده است عبارت WAITING FOR ESP32 را می‌بینید. برای اجرای این نسخه نباید index.html را با دوبار کلیک باز کنید یا از Live Server، Python http.server یا سرور استاتیک دیگری به‌جای Node.js استفاده کنید. ترمینال سرور باید باز بماند. برای توقف سرور Ctrl+C بزنید.
++
++## ۴. پیدا کردن IP لپ‌تاپ و تنظیم ESP32
++
++در PowerShell یا CMD دستور زیر را اجرا کنید:
++
++```powershell
++ipconfig
++```
++
++مقدار IPv4 Address در آداپتور Wi-Fi یا Ethernet متصل به شبکه مشترک را پیدا کنید؛ برای مثال 192.168.1.100. آدرس 127.0.0.1 یا localhost در کد ESP32 اشتباه است، زیرا به خود برد اشاره می‌کند.
++
++در تنظیمات ابتدای فایل Arduino خود، مقادیر متناظر با موارد زیر را تغییر دهید:
++
++```cpp
++const char* WIFI_SSID = "YourWiFiName";       // DIFF: نام وای‌فای خودتان
++const char* WIFI_PASSWORD = "YourPassword"; // DIFF: رمز وای‌فای خودتان
++const char* LAPTOP_IP = "192.168.1.100";      // DIFF: IPv4 لپ‌تاپ
++const uint16_t LAPTOP_PORT = 8082;           // DIFF: پورت سرور
++const char* WS_PATH = "/esp32";              // DIFF: مسیر دریافت ESP32
++```
++
++نام متغیرها را مطابق اسکچ موجود خودتان تنظیم کنید. IP مثال بالا را عیناً کپی نکنید. ارتباط در Firmware با کتابخانه WebSocketsClient برقرار می‌شود:
++
++```cpp
++// DIFF: ESP32 connects to the existing Wi-Fi, not as an access point.
++// این بخش نمونه تنظیم اتصال است، نه کل Firmware.
++WiFi.mode(WIFI_STA);
++WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
++// پس از WL_CONNECTED:
++webSocket.begin(LAPTOP_IP, LAPTOP_PORT, WS_PATH);
++webSocket.setReconnectInterval(2000);
++```
++
++webSocket باید از نوع WebSocketsClient باشد و webSocket.loop() باید در حلقه یا تسک شبکه مرتب اجرا شود. فریم JSON را با sendTXT ارسال کنید. اگر کد قبلی همین تنظیمات را دارد نیاز به تغییر الگوریتم ADC/DMA نیست.
++
++اگر IP لپ‌تاپ بعداً عوض شد، همان IP جدید را در کد برد جایگزین کنید و دوباره Upload کنید. Frontend آدرس سرور را خودکار از URL مرورگر تشخیص می‌دهد؛ هیچ IP ثابتی در JavaScript لازم نیست.
++
++### تغییر پورت سرور
++
++مقدار پیش‌فرض در ابتدای server.js مشخص شده است:
+ 
+ ```js
+-window.OscilloscopeAPI.onEvent((evt) => {
+-  // evt.type: "button" | "softkey" | "knob_turn" | "knob_push"
+-  console.log("UI Event:", evt);
+-});
+-```
+-
+-Push live data from your backend to the UI:
++const HOST = process.env.SCOPE_HOST || "0.0.0.0";
++const PORT = Number(process.env.SCOPE_PORT || 8082);
++const ESP_PATH = "/esp32";
++const UI_PATH = "/ui";
++```
++
++0.0.0.0 یعنی پذیرش اتصال از رابط‌های شبکه لپ‌تاپ، نه IP قابل وارد کردن در کد ESP32. در صورت اشغال پورت می‌توانید بدون ویرایش فایل، پورت را در PowerShell تغییر دهید:
++
++```powershell
++$env:SCOPE_PORT = "8081"
++npm start
++```
++
++در این صورت پورت Firmware و آدرس مرورگر هم باید 8081 باشند.
++
++### فایروال ویندوز
++
++فقط روی یک شبکه محلی مورد اعتماد، اجازه ارتباط ورودی Node.js روی پورت سرور را برای شبکه Private بدهید. اگر Windows Defender Firewall پنجره مجوز نشان داد، Private networks را انتخاب کنید. فایروال را کاملاً غیرفعال نکنید و پورت را روی اینترنت عمومی فوروارد نکنید.
++
++## ۵. پروتکل ارسال داده
++
++ارتباط از نوع WebSocket معمولی (RFC 6455)، نه Socket.IO، MQTT یا HTTP POST است.
++
++| کاربرد | آدرس نمونه |
++| --- | --- |
++| سایت روی لپ‌تاپ | http://localhost:8082 |
++| سایت از دستگاه دیگر در LAN | http://192.168.1.100:8082 |
++| ارسال داده برد | ws://192.168.1.100:8082/esp32 |
++| ارتباط داخلی Frontend | ws://192.168.1.100:8082/ui |
++| وضعیت تشخیصی سرور | http://localhost:8082/health |
++
++### قالب فریم ESP32
++
++نمونه کوچک چهار نقطه‌ای صرفاً برای توضیح قرارداد JSON؛ برد معمولاً 512 نمونه در هر فریم می‌فرستد:
++
++```json
++{
++  "device": "ESP32-SCOPE-01",
++  "mode": "ADC_DMA",
++  "channel": 1,
++  "frame": 42,
++  "stream_id": 1,
++  "frame_start_us": 123456,
++  "sample_count": 4,
++  "sample_rate": 20000,
++  "sample_rate_target": 20000,
++  "observed_sample_rate": 19980,
++  "timing": "nominal",
++  "dma_overflows": 0,
++  "queue_drops": 0,
++  "send_failures": 0,
++  "t": [0, 50, 100, 150],
++  "v": [100, 1500, 2800, 1500],
++  "raw": [124, 1861, 3474, 1861]
++}
++```
++
++| فیلد | واحد / نقش | الزامی |
++| --- | --- | --- |
++| device | رشته شناسه برد | بله |
++| channel | عدد 1 | بله |
++| frame | شمارنده صحیح نامنفی فریم | بله |
++| sample_count | تعداد نمونه‌های فریم (2 تا 8192) | بله |
++| sample_rate | نمونه بر ثانیه؛ نرخ اعلام‌شده برای محور زمان | بله |
++| t | زمان نسبی نمونه‌ها بر حسب میکروثانیه، صعودی | بله |
++| v | ولتاژ ورودی گزارش‌شده Firmware بر حسب میلی‌ولت | بله |
++| raw | آرایه کدهای 12 بیتی ADC، از 0 تا 4095 | خیر |
++| mode | شیوه نمونه‌برداری، مثل ADC_DMA | خیر |
++| stream_id | شناسه صحیح نامنفی دوره نمونه‌برداری | خیر |
++| frame_start_us | زمان آغاز فریم طبق ساعت برد، میکروثانیه | خیر |
++| sample_rate_target | نرخ هدف ADC، نمونه بر ثانیه | خیر |
++| observed_sample_rate | نرخ تقریبی مشاهده‌شده؛ 0 یعنی هنوز در دسترس نیست | خیر |
++| timing | nominal یعنی زمان‌بندی اسمی | خیر |
++| dma_overflows | شمارنده سرریز ADC/DMA | خیر |
++| queue_drops | شمارنده فریم‌های ازدست‌رفته در صف | خیر |
++| send_failures | شمارنده خطاهای ارسال | خیر |
++
++طول t، v و raw (در صورت ارسال) باید برابر sample_count باشد. t و raw باید عدد صحیح، و v عدد متناهی باشد. فریم‌ها باید به شکل **پیام متنی JSON** ارسال شوند، نه باینری. سقف پیام ورودی 256 KiB است. داده ناقص یا نامعتبر رد می‌شود و در /health و نوار وضعیت شمارش می‌شود.
++
++سرور فریم اعتبارسنجی‌شده را در پیامی از نوع scope_frame به مرورگر می‌فرستد. پیام bridge_status نیز وضعیت اتصال، زمان آخرین فریم و شمارنده‌های خطا را اعلام می‌کند. سرور آخرین فریم را در حافظه نگه می‌دارد و با اتصال مرورگر جدید آن را ارسال می‌کند.
++
++## ۶. نحوه استفاده از سایت
++
++| کنترل | عملکرد واقعی |
++| --- | --- |
++| Run / Stop | ادامه نمایش زنده یا ثابت نگه داشتن فریم فعلی |
++| Single | دریافت یک فریم بعدی و ثابت کردن نمایش |
++| Auto Scale | تنظیم مقیاس زمان، ولتاژ و سطح تریگر بر اساس فریم قابل مشاهده |
++| Default Setup | بازگشت به تنظیمات اولیه نمایش؛ ارتباط شبکه حفظ می‌شود |
++| Horizontal Timebase | تغییر ثانیه بر تقسیم (s/div) |
++| Horizontal Position | جابه‌جایی محل نمایش در زمان |
++| CH1 Scale | تغییر ولت بر تقسیم (V/div) |
++| CH1 Position | جابه‌جایی عمودی مسیر و نشانگر صفر |
++| Trigger Level | تنظیم سطح تریگر صعودی نرم‌افزاری برای هم‌ترازی موج؛ کلیک روی پیچ سطح را به میانه Vmin و Vmax می‌برد |
++| DVM / Mode | جابه‌جایی بین Frequency، Pk-Pk، RMS، Average، Minimum و Maximum |
++| Transparent | شفافیت پنجره DVM |
++| Save CSV | دانلود فریم قابل مشاهده با ستون time_us، voltage_v و raw_adc (اگر موجود باشد) |
++
++پیچ‌ها با چرخ ماوس یا کلیک و کشیدن عمودی تنظیم می‌شوند. بعضی پیچ‌ها با کلیک تکی به صفر یا سطح میانه بازمی‌گردند.
++
++- **LIVE**: آخرین داده واقعی دریافت شده و نمایش در حالت Run است.
++- **WAITING FOR ESP32**: سرور آماده است ولی ESP32 متصل نیست.
++- **SERVER OFFLINE**: مرورگر به سرور وصل نیست؛ تلاش برای اتصال مجدد خودکار است.
++- **NO RECENT DATA**: برد متصل است ولی بیش از حدود 2.5 ثانیه فریم معتبر دریافت نشده.
++- **DISPLAY PAUSED / SINGLE ARMED**: توقف محلی نمایش یا انتظار برای یک فریم.
++- **LAST CAPTURE**: شکل موج باقی‌مانده از آخرین دریافت است، نه داده زنده.
++
++نوار وضعیت تعداد فریم‌های دریافت‌شده (RX)، فریم‌های ردشده، شکاف‌های شماره فریم مشاهده‌شده در همان مرورگر و شمارنده‌های اختیاری Firmware را نشان می‌دهد. این شمارنده‌ها الزاماً با هم برابر نیستند: برای مثال مرورگر کند ممکن است فریم‌هایی را برای حفظ پاسخ‌گویی نمایش ندهد. سرور تاریخچه دائمی نگه نمی‌دارد.
++
++### نحوه محاسبه اندازه‌گیری‌ها
++
++- تبدیل ولتاژ: V = v / 1000؛ بهره تقسیم مقاومتی اگر در Firmware اعمال شده است، در سایت دوباره اعمال نمی‌شود.
++- تبدیل زمان: t(s) = (t[i] - t[0]) / 1000000.
++- Vpp = Vmax - Vmin.
++- RMS = sqrt(sum(V[i]^2) / N)، شامل مؤلفه DC.
++- Average = sum(V[i]) / N.
++- Frequency = 1 / متوسط فاصله عبورهای صعودی متوالی با آستانه هیسترزیس. اگر تعداد دوره‌ها کافی نباشد یا عبورها نامنظم باشند، مقدار -- نشان داده می‌شود.
++- محور افقی Canvas بر اساس t و مقیاس واقعی ثانیه/تقسیم رسم می‌شود. بخش خارج از فریم خالی می‌ماند و فریم‌ها به‌صورت مصنوعی به هم متصل نمی‌شوند.
++- تریگر برای نمایش نرم‌افزاری است؛ شروع نمونه‌برداری ADC را کنترل نمی‌کند.
++
++با نرخ اسمی 20 kS/s، فاصله اسمی نمونه‌ها 50 µs است و فریم 512 نمونه‌ای حدود 25.6 ms داده دارد. این نرخ، رزولوشن 12 بیتی و مقیاس نمایش به معنای دقت کالیبره‌شده، پهنای باند 20 kHz یا عملکرد یک اسیلوسکوپ آزمایشگاهی نیستند. نرخ observed صرفاً یک تخمین است و فرکانس قابل اعتماد معمولاً بسیار کمتر از 10 kHz خواهد بود. دقت واقعی به ADC، نویز، نرخ نمونه‌برداری، فیلتر ضد alias و مدار ورودی وابسته است.
++
++## ۷. سیم‌کشی و محدودیت ایمنی
++
++نیازی به پراب تجاری یا BNC برای شروع با سیگنال کم‌ولتاژ ندارید. اگر Firmware قبلی خروجی PWM آزمایشی روی GPIO25 ایجاد می‌کند، برای آزمایش اولیه می‌توان پس از بررسی ولتاژ، GPIO25 را با یک مقاومت سری حدود 1 kΩ به GPIO34 همان برد وصل کرد. زمین دو مدار کم‌ولتاژ ایزوله باید مرجع مشترک داشته باشد. اگر از منبع خارجی استفاده می‌کنید، ابتدا سطح سیگنال را مشخص کنید.
++
++**ورودی ESP32 برای ولتاژ بالا طراحی نشده است.** از اتصال مستقیم ولتاژ منفی، برق شهر، ولتاژ بالاتر از 3.3 V یا مدار بدون ایزولاسیون اطمینان‌یافته به GPIO خودداری کنید. محدوده خطی ADC می‌تواند کمتر از 3.3 V باشد و به تنظیم تضعیف و مدل برد وابسته است. برای اندازه‌گیری دامنه‌های دیگر، مدار ورودی محافظت‌شده، تضعیف، بایاس و کالیبراسیون جداگانه لازم است. شکل کانکتورها در سایت صرفاً نمای گرافیکی است و به معنای وجود آن‌ها در سخت‌افزار نیست.
++
++## ۸. عیب‌یابی
++
++| مشکل | راه‌حل |
++| --- | --- |
++| npm یا node شناخته نمی‌شود | Node.js را نصب کنید و PowerShell جدید باز کنید. |
++| npm install خطای شبکه دارد | دسترسی شبکه به رجیستری npm را بررسی کنید؛ پس از یک نصب موفق سایت آفلاین کار می‌کند. |
++| EADDRINUSE | سرور دیگری روی پورت 8082 فعال است؛ آن را متوقف کنید یا پورت را در هر دو طرف تغییر دهید. |
++| مرورگر SERVER OFFLINE است | npm start را اجرا کنید؛ صفحه را از آدرس HTTP خود Node.js باز کنید. |
++| WAITING FOR ESP32 باقی می‌ماند | IP لپ‌تاپ، پورت، /esp32، اتصال Wi-Fi، فایروال Private و Serial Monitor را بررسی کنید. از Guest Wi-Fi یا شبکه دارای AP Isolation استفاده نکنید. |
++| برد وصل است اما هیچ داده‌ای نیست | بررسی کنید Firmware فریم JSON را با sendTXT می‌فرستد و webSocket.loop() مرتب اجرا می‌شود. |
++| rejected افزایش می‌یابد | /health و ترمینال سرور را برای lastError بررسی کنید؛ واحدها، نام فیلدها و طول آرایه‌ها باید مطابق قرارداد باشند. |
++| فرکانس -- است | فریم باید دست‌کم دو عبور صعودی پایدار داشته باشد؛ نرخ نمونه‌برداری یا طول فریم را متناسب با سیگنال در Firmware تنظیم کنید. |
++| موج خارج از نمایش است | Auto Scale بزنید، سطح تریگر و Position را بررسی کنید. |
++| خطای esp_adc/adc_continuous.h | کتابخانه جداگانه Arduino نیست؛ در Arduino IDE برد ESP32 Dev Module را از بسته esp32 by Espressif Systems سری 3.x انتخاب کنید. بسته Arduino ESP32 Boards یا نسخه قدیمی 2.x ممکن است این هدر را نداشته باشد. اگر بسته 3.x انتخاب شده ولی هدر موجود نیست، نصب بسته را بررسی/ترمیم کنید. |
++| خطای WebSocketsClient.h | کتابخانه WebSockets از Markus Sattler را در Library Manager نصب کنید. |
++| COM در Arduino IDE دیده نمی‌شود | کابل USB دیتادار، Device Manager و درایور مبدل USB به UART روی برد را بررسی کنید. |
++
++### تشخیص وضعیت
++
++پس از اجرای Node.js، آدرس http://localhost:8082/health را باز کنید. deviceConnected وضعیت سوکت برد، receiving دریافت اخیر فریم معتبر، framesReceived تعداد فریم‌های معتبر و rejectedFrames تعداد نمونه‌فریم‌های ردشده را نشان می‌دهند.
++
++## ۹. ساختار پروژه و تغییرات
++
++```text
++oscilloscope-esp32/
++  index.html            رابط و وضعیت اتصال
++  styles.css            ظاهر رابط و استایل نوار وضعیت
++  oscilloscope-api.js   WebSocket مرورگر، پردازش داده و اندازه‌گیری
++  display.js            رسم موج با زمان واقعی
++  controls.js           کنترل نمایش و گرفتن CSV
++  server.js             سرور HTTP و WebSocket (جدید)
++  package.json          وابستگی ws و دستور npm start (جدید)
++  README.md             راهنمای کامل پروژه
++  changes.diff          اختلاف دقیق فایل‌ها نسبت به ZIP اصلی
++  .gitignore
++```
++
++بخش‌های افزوده یا تغییرکرده در فایل‌های JS با `// DIFF:`، در HTML با `<!-- DIFF: ... -->` و در CSS با `/* DIFF: ... */` مشخص شده‌اند. package.json یک فایل کاملاً جدید است؛ چون JSON استاندارد از کامنت پشتیبانی نمی‌کند، کامنت DIFF داخل آن قرار نگرفته است. changes.diff تغییرات دقیق خط‌به‌خط را نشان می‌دهد.
++
++رابط قبلی و ساختار کلی فایل‌ها حفظ شده‌اند، اما سازوکار نمایش موج ساختگی حذف شده، مشخصات دستگاه متناسب با ESP32 تغییر کرده و وضعیت CH2 و قابلیت‌های پیاده‌سازی‌نشده غیرفعال شده‌اند.
++
++### JavaScript API
++
++رابط window.OscilloscopeAPI باقی مانده است. اتصال پیش‌فرض با مسیر /ui از همان میزبان و پورت صفحه برقرار می‌شود. اتصال دستی در کنسول مرورگر هم ممکن است:
+ 
+ ```js
+-// Update waveform traces (arrays of voltage samples)
+-window.OscilloscopeAPI.setWaveforms({
+-  ch1: floatArrayOfVolts,
+-  ch2: floatArrayOfVolts,
+-  math: null
+-});
+-
+-// Update bottom measurement bar
+-window.OscilloscopeAPI.setMeasurements([
+-  { name: "Freq(1):", value: "1.0001kHz" },
+-  { name: "Pk-Pk(1):", value: "2.59V" },
+-  { name: "Phase(1→2):", value: "91.79°" }
+-]);
+-
+-// Update floating DVM overlay
+-window.OscilloscopeAPI.setDvm({
+-  visible: true,
+-  transparent: false,
+-  digits: "1.00",
+-  modeLabel: "Frequency",
+-  unit: "kHz",
+-  subValue: "999.98Hz"
+-});
+-
+-// Update on-screen softkey menu
+-window.OscilloscopeAPI.setSoftkeys("Analyze", [
+-  { label: "Features", value: "DVM", active: true, icon: "dvm" },
+-  { label: "Source", value: "1" },
+-  { label: "Mode", value: "Frequency", icon: "cycle" },
+-  { label: "Transparent", checkbox: true, checked: false },
+-  { label: "Auto Range", checkbox: true, checked: false, disabled: true },
+-  { empty: true }
+-]);
+-```
+-
+-### WebSocket Protocol
+-
+-Connect automatically by passing `?ws=ws://localhost:8765` in the URL, or call:
+-
+-```js
+-window.OscilloscopeAPI.connectWebSocket("ws://localhost:8765");
+-```
+-
+-- **Outbound (UI → Backend)**: `{ "type": "ui_event", "event": { ... } }`
+-- **Inbound (Backend → UI)**: JSON objects with `"type"` set to `"state"`, `"waveforms"`, `"measurements"`, `"dvm"`, or `"softkeys"`.
+-
+-## Author
+-
+-- **mayimhamid**
++window.OscilloscopeAPI.connectWebSocket("ws://localhost:8082/ui");
++window.OscilloscopeAPI.onEvent(event => console.log(event));
++window.OscilloscopeAPI.getState();
++```
++
++متدهای setState، setWaveforms، setMeasurements، setDvm، setSoftkeys و onStateChange برای توسعه رابط حفظ شده‌اند. UI رویدادهای کنترلی را به شکل ui_event ارسال می‌کند، اما سرور فعلی آن‌ها را به برد منتقل نمی‌کند.
++
++## ۱۰. محدودیت‌های نسخه
++
++- CH2، FFT، ورودی تریگر خارجی، کنترل واقعی Wave Gen، تغییر نرخ ADC و تغییر تنظیمات سخت‌افزاری از سایت هنوز پشتیبانی نمی‌شوند.
++- Run/Stop و Single فقط بر نحوه نمایش در مرورگر اثر می‌گذارند؛ Firmware در پس‌زمینه نمونه‌برداری را ادامه می‌دهد.
++- اتصال WebSocket فعلاً بدون TLS و احراز هویت است و صرفاً برای LAN خصوصی طراحی شده است. برای دسترسی از اینترنت نیاز به طراحی امنیتی جداگانه دارید.
++- اسکچ در پوشه ESP32_D0WD_V3_Scope قرار دارد؛ برای اجرای آن باید همان اسکچ ESP32 با قرارداد JSON بالا را روی برد Upload کنید.
++- اجرای واقعی روی برد و شبکه کاربر در این مرحله تأیید نشده است. پس از نصب وابستگی‌ها اتصال، نرخ نمونه‌برداری و ولتاژها را با سیگنال کم‌ولتاژ معلوم بررسی کنید.
++
++## توسعه‌دهنده اولیه
++
++**mayimhamid** — رابط گرافیکی اولیه.
+--- a/index.html
++++ b/index.html
+@@ -3,46 +3,51 @@
+ <head>
+   <meta charset="UTF-8" />
+   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+-  <title>Keysight EDUX1052A Digital Storage Oscilloscope</title>
++  <!-- DIFF: identify the actual ESP32 acquisition hardware. -->
++  <title>ESP32 Scope | LAN Oscilloscope</title>
+   <link rel="stylesheet" href="styles.css" />
+ </head>
+ <body>
+   <div class="viewport-stage" id="viewport-stage">
+     <div class="scope-assembly" id="scope-assembly">
+       <!-- Main Oscilloscope Chassis -->
+-      <div class="scope-chassis" role="application" aria-label="Keysight EDUX1052A Digital Storage Oscilloscope">
++      <div class="scope-chassis" role="application" aria-label="ESP32 Scope LAN Oscilloscope">
+ 
+         <!-- TOP HEADER BAR -->
+         <header class="top-header">
+           <div class="header-left">
+-            <!-- Keysight Red Waveform Logo -->
+-            <div class="keysight-brand">
+-              <svg class="keysight-wave-svg" viewBox="0 0 64 26" aria-hidden="true">
+-                <polyline points="2,14 9,14 13,5 18,22 23,3 28,24 33,4 38,22 43,7 48,18 52,14 62,14"
+-                  fill="none" stroke="#e2231a" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+-              </svg>
+-              <span class="keysight-wordmark">KEYSIGHT</span>
+-            </div>
+-            <span class="model-name">EDUX1052A</span>
+-            <span class="model-subtitle">Digital Storage Oscilloscope</span>
+-          </div>
+-
++            <!-- DIFF: ESP32 identity and realistic target specifications. -->
++            <div class="scope-brand">
++              <span class="scope-brand-symbol" aria-hidden="true">~</span>
++              <span>ESP<span class="scope-brand-accent">Scope</span></span>
++            </div>
++            <span class="model-name">ESP32-D0WD-V3</span>
++            <span class="model-subtitle">Wi-Fi Oscilloscope</span>
++          </div>
+           <div class="header-divider"></div>
+-
+           <div class="header-specs">
+-            <span>50 MHz</span>
+-            <span>1 GSa/s</span>
+-          </div>
+-
+-          <div class="header-divider"></div>
+-
+-          <div class="header-right">
+-            <div class="megazoom-logo" aria-label="MEGAZoom">
+-              <span class="mz-mega">MEGA</span><span class="mz-z-wrap"><span class="mz-z-ring"></span><span class="mz-z">Z</span></span><span class="mz-oom">oom</span>
+-            </div>
+-            <div class="infiniivision-logo">InfiniiVision</div>
++            <span>12-bit ADC</span>
++            <span>20 kS/s target</span>
++          </div>
++          <div class="header-right scope-header-mode">
++            <span>ADC / DMA</span>
++            <span>1 CHANNEL</span>
+           </div>
+         </header>
++
++        <!-- DIFF: live server/device connection and capture diagnostics. -->
++        <section class="scope-network-status" aria-label="Acquisition status">
++          <div class="scope-status-row">
++            <span id="scope-link-state" data-state="offline" role="status">CONNECTING</span>
++            <span id="scope-device">—</span>
++            <span id="scope-rate">Nominal — · observed —</span>
++            <span id="scope-frame-info">No capture</span>
++          </div>
++          <div class="scope-status-details">
++            <span id="scope-loss">RX 0 · rejected 0 · gaps 0 · DMA — · queue — · send —</span>
++            <span id="scope-last-error" hidden></span>
++          </div>
++        </section>
+ 
+         <!-- MAIN BODY: LEFT LCD BEZEL + RIGHT CONTROL PANEL -->
+         <main class="main-body">
+@@ -52,21 +57,21 @@
+             <div class="lcd-recess">
+               <div class="lcd-screen" id="lcd-screen">
+ 
+-                <!-- LCD Top Status Bar -->
++                <!-- DIFF: LCD defaults match one live ADC channel. -->
+                 <div class="lcd-topbar">
+                   <div class="tb-channels">
+                     <div class="tb-ch tb-ch1" id="tb-ch1">
+                       <span class="tb-ch-num">1</span>
+-                      <span class="tb-ch-val" id="val-ch1-scale">500<span class="unit">mV/</span></span>
+-                    </div>
+-                    <div class="tb-ch tb-ch2" id="tb-ch2">
++                      <span class="tb-ch-val" id="val-ch1-scale">1.00<span class="unit">V/</span></span>
++                    </div>
++                    <div class="tb-ch tb-ch2 is-off" id="tb-ch2">
+                       <span class="tb-ch-num">2</span>
+                       <span class="tb-ch-val" id="val-ch2-scale">500<span class="unit">mV/</span></span>
+                     </div>
+                   </div>
+                   <div class="tb-timebase">
+                     <span class="tb-pos" id="val-hpos">0.0s</span>
+-                    <span class="tb-scale" id="val-tscale">200.0<span class="unit">µs/</span></span>
++                    <span class="tb-scale" id="val-tscale">2.00<span class="unit">ms/</span></span>
+                   </div>
+                   <div class="tb-acq-mode" id="val-acq-mode">Auto</div>
+                   <div class="tb-trigger" id="tb-trigger">
+@@ -75,7 +80,7 @@
+                       <polyline points="5,7 7,4 9,7" fill="none" stroke="#f2e84b" stroke-width="1.4" />
+                     </svg>
+                     <span class="tb-trig-src" id="val-trig-src">1</span>
+-                    <span class="tb-trig-lvl" id="val-trig-lvl">-20.0<span class="unit">mV</span></span>
++                    <span class="tb-trig-lvl" id="val-trig-lvl">1.65<span class="unit">V</span></span>
+                   </div>
+                 </div>
+ 
+@@ -84,32 +89,29 @@
+                   <div class="graticule-wrap">
+                     <canvas id="scope-canvas"></canvas>
+ 
+-                    <!-- Floating DVM Overlay Box -->
++                    <!-- DIFF: no prefilled demonstration readings. -->
+                     <div class="dvm-overlay" id="dvm-overlay">
+                       <div class="dvm-main-row">
+-                        <span class="dvm-digits" id="dvm-digits">1.00</span>
++                        <span class="dvm-digits" id="dvm-digits">--</span>
+                         <div class="dvm-meta">
+                           <span class="dvm-mode-label" id="dvm-mode-label">Frequency</span>
+-                          <span class="dvm-unit" id="dvm-unit">kHz</span>
++                          <span class="dvm-unit" id="dvm-unit">Hz</span>
+                         </div>
+                       </div>
+                       <div class="dvm-sub-row" id="dvm-sub-row">
+-                        <span>Frequency:</span>
+-                        <span id="dvm-sub-val">999.98Hz</span>
++                        <span id="dvm-sub-label">Frequency:</span>
++                        <span id="dvm-sub-val">--</span>
+                       </div>
+                     </div>
+                   </div>
+ 
+                   <!-- On-Screen Softkey Menu -->
+                   <aside class="lcd-menu" aria-label="On-screen Menu">
+-                    <div class="lcd-menu-brand">
+-                      <svg class="lcd-brand-wave" viewBox="0 0 36 16" aria-hidden="true">
+-                        <polyline points="1,9 5,9 7,3 10,14 13,2 16,14 19,3 22,13 25,5 28,11 31,9 35,9"
+-                          fill="none" stroke="#e2231a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+-                      </svg>
++                    <!-- DIFF: real hardware channel identification. -->
++                    <div class="lcd-menu-brand scope-menu-brand">
+                       <div class="lcd-brand-text">
+-                        <span class="lcd-brand-ks">KEYSIGHT</span>
+-                        <span class="lcd-brand-tech">TECHNOLOGIES</span>
++                        <span class="lcd-brand-ks">ESP SCOPE</span>
++                        <span class="lcd-brand-tech">ADC1 · GPIO34</span>
+                       </div>
+                     </div>
+ 
+@@ -120,7 +122,7 @@
+                         <div class="sk-label">Features</div>
+                         <div class="sk-value has-icon"><span class="sk-dvm-icon"></span>DVM</div>
+                       </div>
+-                      <div class="lcd-softkey" data-softkey="1">
++                      <div class="lcd-softkey disabled" data-softkey="1">
+                         <div class="sk-label">Source</div>
+                         <div class="sk-value">1</div>
+                       </div>
+@@ -141,55 +143,59 @@
+                   </aside>
+                 </div>
+ 
+-                <!-- LCD Bottom Measurement Bar -->
++                <!-- DIFF: measurements are computed from incoming frames. -->
+                 <div class="lcd-bottombar">
+                   <div class="bm-dvm-mini" id="bm-dvm-mini">
+-                    <span class="bm-mini-digits" id="bm-mini-digits">1.00</span>
++                    <span class="bm-mini-digits" id="bm-mini-digits">--</span>
+                     <div class="bm-mini-units">
+                       <span id="bm-mini-top">Hz</span>
+-                      <span id="bm-mini-bot">k</span>
++                      <span id="bm-mini-bot"></span>
+                     </div>
+                   </div>
+                   <div class="bm-meas-list" id="bm-meas-list">
+                     <div class="bm-meas-item">
+                       <span class="bm-meas-name">Freq(1):</span>
+-                      <span class="bm-meas-val">1.0001kHz</span>
++                      <span class="bm-meas-val">--</span>
+                     </div>
+                     <div class="bm-meas-item">
+                       <span class="bm-meas-name">Pk-Pk(1):</span>
+-                      <span class="bm-meas-val">2.59V</span>
++                      <span class="bm-meas-val">--</span>
+                     </div>
+                     <div class="bm-meas-item">
+-                      <span class="bm-meas-name">Phase(1→2):</span>
+-                      <span class="bm-meas-val">91.79°</span>
+-                    </div>
+-                  </div>
+-                </div>
+-
+-              </div>
+-            </div>
+-
+-            <!-- Physical Softkey Column (Back + 6 Softkeys) -->
++                      <span class="bm-meas-name">RMS(1):</span>
++                      <span class="bm-meas-val">--</span>
++                    </div>
++                    <div class="bm-meas-item">
++                      <span class="bm-meas-name">Avg(1):</span>
++                      <span class="bm-meas-val">--</span>
++                    </div>
++                  </div>
++                </div>
++
++              </div>
++            </div>
++
++            <!-- DIFF: physical softkeys with unimplemented actions disabled. -->
+             <div class="bezel-softkey-col">
+-              <button class="hw-btn hw-back" data-control="back" title="Back">Back</button>
++              <button class="hw-btn hw-back" data-control="back" title="Back" disabled>Back</button>
+               <div class="hw-softkeys-stack">
+                 <button class="hw-btn hw-softkey" data-control="softkey-0" data-softkey-btn="0" aria-label="Softkey 1"></button>
+-                <button class="hw-btn hw-softkey" data-control="softkey-1" data-softkey-btn="1" aria-label="Softkey 2"></button>
++                <button class="hw-btn hw-softkey" data-control="softkey-1" data-softkey-btn="1" aria-label="Source fixed to CH1" disabled></button>
+                 <button class="hw-btn hw-softkey" data-control="softkey-2" data-softkey-btn="2" aria-label="Softkey 3"></button>
+                 <button class="hw-btn hw-softkey" data-control="softkey-3" data-softkey-btn="3" aria-label="Softkey 4"></button>
+-                <button class="hw-btn hw-softkey" data-control="softkey-4" data-softkey-btn="4" aria-label="Softkey 5"></button>
+-                <button class="hw-btn hw-softkey" data-control="softkey-5" data-softkey-btn="5" aria-label="Softkey 6"></button>
++                <button class="hw-btn hw-softkey" data-control="softkey-4" data-softkey-btn="4" aria-label="Auto range unavailable" disabled></button>
++                <button class="hw-btn hw-softkey" data-control="softkey-5" data-softkey-btn="5" aria-label="Unused softkey" disabled></button>
+               </div>
+             </div>
+           </section>
+ 
+-          <!-- RIGHT CONTROL PANEL -->
++          <!-- DIFF: existing control panel; unsupported hardware controls are disabled. -->
+           <section class="right-controls" aria-label="Oscilloscope Controls">
+ 
+             <!-- UPPER SECTION: AutoScale/DefaultSetup | Horizontal | Run/Stop/Single -->
+             <div class="ctrl-upper">
+               <div class="ctrl-left-utility">
+-                <button class="hw-btn hw-light" data-control="auto-scale">Auto<br>Scale</button>
++                <button class="hw-btn hw-light" data-control="auto-scale" disabled>Auto<br>Scale</button>
+                 <button class="hw-btn hw-dark" data-control="default-setup">Default<br>Setup</button>
+               </div>
+ 
+@@ -219,8 +225,8 @@
+ 
+                   <!-- Acquire + Zoom -->
+                   <div class="horiz-mid-btns">
+-                    <button class="hw-btn hw-dark hw-sm" data-control="acquire">Acquire</button>
+-                    <button class="hw-btn hw-round hw-dark" data-control="zoom" title="Zoom" aria-label="Zoom">
++                    <button class="hw-btn hw-dark hw-sm" data-control="acquire" disabled title="Not implemented in this firmware">Acquire</button>
++                    <button class="hw-btn hw-round hw-dark" data-control="zoom" title="Zoom" aria-label="Zoom" disabled>
+                       <svg viewBox="0 0 16 16" class="zoom-svg" aria-hidden="true">
+                         <circle cx="6.8" cy="6.8" r="4.2" fill="none" stroke="#d5dae0" stroke-width="1.5" />
+                         <line x1="10" y1="10" x2="14" y2="14" stroke="#d5dae0" stroke-width="1.7" stroke-linecap="round" />
+@@ -272,9 +278,9 @@
+                   <span class="line"></span>
+                 </div>
+                 <div class="measure-top-row">
+-                  <button class="hw-btn hw-dark hw-med" data-control="analyze">Analyze</button>
+-                  <button class="hw-btn hw-dark hw-med" data-control="meas">Meas</button>
+-                  <button class="hw-btn hw-dark hw-med" data-control="cursors">Cursors</button>
++                  <button class="hw-btn hw-dark hw-med" data-control="analyze" disabled title="Not implemented in this firmware">Analyze</button>
++                  <button class="hw-btn hw-dark hw-med" data-control="meas" disabled title="Not implemented in this firmware">Meas</button>
++                  <button class="hw-btn hw-dark hw-med" data-control="cursors" disabled title="Not implemented in this firmware">Cursors</button>
+                   <div class="knob-unit cursor-knob-unit">
+                     <button class="rotary-knob knob-sm" data-knob="cursors" data-push="cursors-select" aria-label="Cursors Knob">
+                       <span class="knob-cap"><span class="knob-notch"></span></span>
+@@ -283,11 +289,12 @@
+                   </div>
+                 </div>
+                 <div class="measure-bot-row">
+-                  <button class="hw-btn hw-dark hw-sq" data-control="save-recall">Save<br>Recall</button>
+-                  <button class="hw-btn hw-dark hw-sq" data-control="utility">Utility</button>
+-                  <button class="hw-btn hw-dark hw-sq" data-control="display">Display</button>
+-                  <button class="hw-btn hw-dark hw-sq" data-control="quick-action">Quick<br>Action</button>
+-                  <button class="hw-btn hw-dark hw-sq" data-control="save-usb">Save<br>to USB</button>
++                  <button class="hw-btn hw-dark hw-sq" data-control="save-recall" disabled title="Not implemented in this firmware">Save<br>Recall</button>
++                  <button class="hw-btn hw-dark hw-sq" data-control="utility" disabled title="Not implemented in this firmware">Utility</button>
++                  <button class="hw-btn hw-dark hw-sq" data-control="display" disabled title="Not implemented in this firmware">Display</button>
++                  <button class="hw-btn hw-dark hw-sq" data-control="quick-action" disabled title="Not implemented in this firmware">Quick<br>Action</button>
++                  <!-- DIFF: export the current capture as CSV. -->
++                  <button class="hw-btn hw-dark hw-sq" data-control="save-usb" title="Download current capture as CSV" disabled>Save<br>CSV</button>
+                 </div>
+               </div>
+             </div>
+@@ -316,7 +323,8 @@
+                         <path d="M1,9 Q4.5,1 8,9 T15,9" fill="none" stroke="#b5bbc2" stroke-width="1.3" />
+                       </svg>
+                     </div>
+-                    <button class="hw-btn hw-math-pill" id="btn-math" data-control="math">Math</button>
++                    <!-- DIFF: Math is unavailable on this one-channel firmware. -->
++                    <button class="hw-btn hw-math-pill" id="btn-math" data-control="math" disabled title="Requires a math trace">Math</button>
+                     <div class="knob-unit">
+                       <button class="rotary-knob knob-sm" data-knob="ch1-pos" data-push="ch1-zero" aria-label="Channel 1 Vertical Position">
+                         <span class="knob-cap"><span class="knob-notch"></span></span>
+@@ -328,27 +336,27 @@
+                   <!-- Center Vertical Buttons Column -->
+                   <div class="vert-mid-col">
+                     <span class="push-hint center">Push<br>for Fine</span>
+-                    <button class="hw-btn hw-light hw-sm" data-control="fft">FFT</button>
+-                    <button class="hw-btn hw-dark hw-sm" data-control="help">Help</button>
++                    <button class="hw-btn hw-light hw-sm" data-control="fft" disabled title="Not implemented in this firmware">FFT</button>
++                    <button class="hw-btn hw-dark hw-sm" data-control="help" disabled title="Not implemented in this firmware">Help</button>
+                     <span class="push-hint center">Push<br>to Zero</span>
+                   </div>
+ 
+-                  <!-- CH2 Column -->
++                  <!-- DIFF: CH2 Column -->
+                   <div class="vert-col">
+                     <div class="knob-row-vert">
+                       <svg class="wave-glyph small-amp" viewBox="0 0 14 14" aria-hidden="true">
+                         <path d="M1,7 Q4,4 7,7 T13,7" fill="none" stroke="#b5bbc2" stroke-width="1.2" />
+                       </svg>
+-                      <button class="rotary-knob knob-lg" data-knob="ch2-scale" data-push="ch2-fine" aria-label="Channel 2 Vertical Scale">
++                      <button class="rotary-knob knob-lg" disabled title="Channel 2 not connected" data-knob="ch2-scale" data-push="ch2-fine" aria-label="Channel 2 Vertical Scale">
+                         <span class="knob-cap"><span class="knob-notch"></span></span>
+                       </button>
+                       <svg class="wave-glyph large-amp" viewBox="0 0 16 18" aria-hidden="true">
+                         <path d="M1,9 Q4.5,1 8,9 T15,9" fill="none" stroke="#b5bbc2" stroke-width="1.3" />
+                       </svg>
+                     </div>
+-                    <button class="hw-btn hw-ch2-bar is-active" id="btn-ch2-bar" data-control="ch2-indicator" aria-label="Channel 2 Active"></button>
++                    <button class="hw-btn hw-ch2-bar" id="btn-ch2-bar" data-control="ch2-indicator" aria-label="Channel 2 unavailable" disabled></button>
+                     <div class="knob-unit">
+-                      <button class="rotary-knob knob-sm" data-knob="ch2-pos" data-push="ch2-zero" aria-label="Channel 2 Vertical Position">
++                      <button class="rotary-knob knob-sm" disabled title="Channel 2 not connected" data-knob="ch2-pos" data-push="ch2-zero" aria-label="Channel 2 Vertical Position">
+                         <span class="knob-cap"><span class="knob-notch"></span></span>
+                       </button>
+                       <div class="arrow-pair">▲ ▼</div>
+@@ -358,8 +366,8 @@
+                   <!-- Channel Select Stack (1, 2, External) -->
+                   <div class="vert-ch-stack">
+                     <button class="hw-btn hw-ch-btn hw-ch1-btn is-active" id="btn-ch1" data-control="ch1">1</button>
+-                    <button class="hw-btn hw-ch-btn hw-ch2-btn is-active" id="btn-ch2" data-control="ch2">2</button>
+-                    <button class="hw-btn hw-light hw-ext-btn" data-control="external">External</button>
++                    <button class="hw-btn hw-ch-btn hw-ch2-btn" id="btn-ch2" data-control="ch2" disabled title="Channel 2 not connected">2</button>
++                    <button class="hw-btn hw-light hw-ext-btn" data-control="external" disabled title="External input unavailable">External</button>
+                   </div>
+                 </div>
+               </div>
+@@ -372,28 +380,28 @@
+                   <span class="knob-cap"><span class="knob-notch"></span></span>
+                 </button>
+                 <div class="trig-level-label">Level</div>
+-                <button class="hw-btn hw-dark hw-trig-btn" data-control="trigger">Trigger</button>
++                <button class="hw-btn hw-dark hw-trig-btn" data-control="trigger" disabled title="Not implemented in this firmware">Trigger</button>
+                 <div class="force-wrap">
+                   <span class="force-label">Force</span>
+-                  <button class="hw-btn hw-round-xs hw-dark" data-control="force-trig" aria-label="Force Trigger"></button>
+-                </div>
+-                <button class="hw-btn hw-light hw-wavegen-btn" data-control="wave-gen">Wave<br>Gen</button>
++                  <button class="hw-btn hw-round-xs hw-dark" data-control="force-trig" aria-label="Force Trigger" disabled title="Not implemented in this firmware"></button>
++                </div>
++                <button class="hw-btn hw-light hw-wavegen-btn" data-control="wave-gen" disabled title="Not implemented in this firmware">Wave<br>Gen</button>
+               </div>
+             </div>
+ 
+           </section>
+         </main>
+ 
+-        <!-- BOTTOM FRONT APRON -->
++        <!-- DIFF: decorative connectors only; no high-voltage ratings or physical BNC required. -->
+         <footer class="bottom-apron" aria-label="Front Panel Connectors and Power">
+           <div class="apron-left">
+-            <button class="hw-btn power-btn" data-control="power" aria-label="Power Switch"></button>
++            <button class="hw-btn power-btn" data-control="power" aria-label="Power Switch" disabled title="Not implemented in this firmware"></button>
+             <div class="power-symbols">
+               <div class="pwr-row"><span class="pwr-cap"></span><span class="pwr-sym">○</span></div>
+               <div class="pwr-row"><span class="pwr-cap"></span><span class="pwr-sym">|</span></div>
+             </div>
+ 
+-            <div class="usb-port" title="USB Host Port">
++            <div class="usb-port" title="Illustration only; download CSV using Save CSV">
+               <div class="usb-inner">
+                 <div class="usb-tongue"></div>
+               </div>
+@@ -411,7 +419,7 @@
+             <div class="probe-comp-group">
+               <span class="apron-tiny-label">Demo</span>
+               <div class="probe-posts">
+-                <span class="metal-post" title="Probe Comp"></span>
++                <span class="metal-post" title="Illustration only"></span>
+                 <span class="metal-post" title="Ground"></span>
+               </div>
+               <div class="probe-labels">
+@@ -422,7 +430,7 @@
+           </div>
+ 
+           <div class="apron-center">
+-            <div class="bnc-socket" title="Gen Out">
++            <div class="bnc-socket" title="Illustration only; firmware test output GPIO25">
+               <div class="bnc-nut">
+                 <div class="bnc-barrel">
+                   <div class="bnc-dielectric">
+@@ -433,7 +441,7 @@
+             </div>
+             <div class="gen-out-label">
+               <span class="esd-warn">⚠</span>
+-              <span>Gen<br>Out</span>
++              <span>GPIO25<br>Test</span>
+             </div>
+           </div>
+ 
+@@ -441,7 +449,7 @@
+             <!-- CH1 BNC -->
+             <div class="ch-bnc-block">
+               <div class="bnc-badge badge-ch1">1</div>
+-              <div class="bnc-socket ring-ch1" title="Channel 1 Input">
++              <div class="bnc-socket ring-ch1" title="CH1 uses GPIO34, not a BNC connector">
+                 <div class="bnc-nut">
+                   <div class="bnc-barrel">
+                     <div class="bnc-dielectric">
+@@ -452,14 +460,14 @@
+               </div>
+               <div class="bnc-spec-text">
+                 <span class="esd-warn">⚠</span>
+-                <span>CH1 and CH2<br>Inputs<br>1MΩ ≈ 16pF<br>150V RMS</span>
++                <span>CH1 / GPIO34<br>Low voltage only<br>0–3.3 V max*</span>
+               </div>
+             </div>
+ 
+             <!-- CH2 BNC -->
+             <div class="ch-bnc-block">
+               <div class="bnc-badge badge-ch2">2</div>
+-              <div class="bnc-socket ring-ch2" title="Channel 2 Input">
++              <div class="bnc-socket ring-ch2" title="Channel 2 not connected">
+                 <div class="bnc-nut">
+                   <div class="bnc-barrel">
+                     <div class="bnc-dielectric">
+@@ -470,14 +478,14 @@
+               </div>
+               <div class="bnc-spec-text">
+                 <span class="esd-warn">⚠</span>
+-                <span>Ext Trig<br>Input<br>30V RMS</span>
++                <span>CH2<br>Not connected<br>*ADC range varies</span>
+               </div>
+             </div>
+ 
+             <!-- Ext Trig BNC -->
+             <div class="ch-bnc-block">
+               <div class="bnc-badge badge-ext">Ext<br>Trig</div>
+-              <div class="bnc-socket ring-ext" title="External Trigger Input">
++              <div class="bnc-socket ring-ext" title="External trigger not connected">
+                 <div class="bnc-nut">
+                   <div class="bnc-barrel">
+                     <div class="bnc-dielectric">
+--- /dev/null
++++ b/ESP32_D0WD_V3_Scope/ESP32_D0WD_V3_Scope.ino
+@@ -0,0 +1,357 @@
++#include <Arduino.h>
++#include <WiFi.h>
++#include <WebSocketsClient.h>
++#include <esp_adc/adc_continuous.h>
++#include <esp_adc/adc_cali.h>
++#include <esp_adc/adc_cali_scheme.h>
++#include <soc/soc_caps.h>
++#include <esp_err.h>
++#include <esp_timer.h>
++#include <freertos/FreeRTOS.h>
++#include <freertos/task.h>
++#include <freertos/queue.h>
++
++// ================= NETWORK CONFIG =================
++const char* WIFI_SSID = "YOUR_WIFI_NAME";
++const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
++const char* LAPTOP_IP = "192.168.1.100";
++const uint16_t LAPTOP_PORT = 8082; // DIFF: laptop server port
++const char* WS_PATH = "/esp32";
++const bool USE_STATIC_IP = false;
++IPAddress ESP32_IP(192, 168, 1, 50);
++IPAddress GATEWAY(192, 168, 1, 1);
++IPAddress SUBNET(255, 255, 255, 0);
++
++// ================= HARDWARE CONFIG ================
++const adc_channel_t ADC_CHANNEL = ADC_CHANNEL_6; // GPIO34, ADC1
++const adc_atten_t ADC_ATTEN = ADC_ATTEN_DB_11;
++const uint32_t ADC_SAMPLE_RATE_HZ = 20000;       // Requested DMA rate
++const uint32_t TIMEBASE_HZ = ADC_SAMPLE_RATE_HZ;  // Adjust only after measurement
++const size_t FRAME_SAMPLES = 512;
++const float VOLTAGE_GAIN = 2.0f;                 // Two equal divider resistors
++const bool SEND_RAW_ADC = false;                 // Include raw[] if needed
++const bool ENABLE_TEST_SIGNAL = true;
++const uint8_t PWM_PIN = 25;
++const uint32_t TEST_FREQUENCY_HZ = 100;
++
++#if !CONFIG_IDF_TARGET_ESP32
++#error "Select ESP32 Dev Module (classic ESP32)."
++#endif
++
++// ================= DMA AND QUEUE ==================
++constexpr uint32_t DMA_FRAME_BYTES = 512;
++constexpr uint32_t DMA_POOL_BYTES = 16384;
++constexpr size_t QUEUE_FRAMES = 8;
++
++struct ScopeFrame {
++    uint32_t frame;
++    uint32_t streamId;
++    uint32_t startUs;
++    uint32_t dmaOverflows;
++    uint32_t queueDrops;
++    uint32_t observedRate;
++    uint16_t raw[FRAME_SAMPLES];
++};
++
++QueueHandle_t frameQueue = nullptr;
++WebSocketsClient webSocket;
++uint16_t voltageLUT[4096];
++volatile uint32_t dmaOverflows = 0;
++uint32_t sendFailures = 0;
++String packet;
++
++// Called by the ADC driver in interrupt context.
++static bool IRAM_ATTR onPoolOverflow(
++    adc_continuous_handle_t,
++    const adc_continuous_evt_data_t*,
++    void*
++) {
++    dmaOverflows++;
++    return false;
++}
++
++void setupCalibration() {
++    adc_cali_handle_t cal = nullptr;
++    adc_cali_line_fitting_config_t cfg = {};
++    cfg.unit_id = ADC_UNIT_1;
++    cfg.atten = ADC_ATTEN;
++    cfg.bitwidth = ADC_BITWIDTH_12;
++    cfg.default_vref = 1100;
++
++    ESP_ERROR_CHECK(adc_cali_create_scheme_line_fitting(&cfg, &cal));
++
++    // Precalculate the voltage conversion, outside the capture loop.
++    for (int raw = 0; raw < 4096; ++raw) {
++        int mv = 0;
++        ESP_ERROR_CHECK(adc_cali_raw_to_voltage(cal, raw, &mv));
++        if (mv < 0) mv = 0;
++        voltageLUT[raw] = (uint16_t)(mv * VOLTAGE_GAIN + 0.5f);
++    }
++
++    ESP_ERROR_CHECK(adc_cali_delete_scheme_line_fitting(cal));
++    Serial.println("ADC calibration ready");
++}
++
++adc_continuous_handle_t startADC() {
++    adc_continuous_handle_t handle = nullptr;
++
++    adc_continuous_handle_cfg_t pool = {};
++    pool.max_store_buf_size = DMA_POOL_BYTES;
++    pool.conv_frame_size = DMA_FRAME_BYTES;
++    ESP_ERROR_CHECK(adc_continuous_new_handle(&pool, &handle));
++
++    adc_digi_pattern_config_t pattern = {};
++    pattern.unit = ADC_UNIT_1;
++    pattern.channel = ADC_CHANNEL;               // GPIO34
++    pattern.atten = ADC_ATTEN;
++    pattern.bit_width = ADC_BITWIDTH_12;
++
++    adc_continuous_config_t cfg = {};
++    cfg.sample_freq_hz = ADC_SAMPLE_RATE_HZ;
++    cfg.conv_mode = ADC_CONV_SINGLE_UNIT_1;
++    cfg.format = ADC_DIGI_OUTPUT_FORMAT_TYPE1;
++    cfg.pattern_num = 1;
++    cfg.adc_pattern = &pattern;
++    ESP_ERROR_CHECK(adc_continuous_config(handle, &cfg));
++
++    adc_continuous_evt_cbs_t callbacks = {};
++    callbacks.on_pool_ovf = onPoolOverflow;
++    ESP_ERROR_CHECK(adc_continuous_register_event_callbacks(
++        handle, &callbacks, nullptr));
++
++    ESP_ERROR_CHECK(adc_continuous_start(handle));
++    return handle;
++}
++
++// DMA keeps sampling while the Arduino loop sends older frames.
++// A bounded queue prevents a slow network from blocking the ADC task.
++void adcTask(void *arg) {
++    alignas(4) uint8_t bytes[DMA_FRAME_BYTES];
++    ScopeFrame frame = {};
++    uint32_t frameNumber = 0;
++    uint32_t streamId = 0;
++    uint32_t queueDrops = 0;
++
++    for (;;) {
++        const uint32_t overflowSnapshot = dmaOverflows;
++        const uint64_t rateStartUs = esp_timer_get_time();
++        adc_continuous_handle_t handle = startADC();
++        const uint32_t streamStartUs = micros();
++        const uint32_t epoch = ++streamId;
++
++        size_t used = 0;
++        uint64_t totalSamples = 0;
++        uint64_t rateWindowStart = rateStartUs;
++        uint64_t rateWindowSamples = 0;
++        uint32_t observedRate = 0;
++        bool invalidData = false;
++
++        Serial.printf("ADC DMA running, stream %lu, target %lu S/s\n",
++            (unsigned long)epoch, (unsigned long)ADC_SAMPLE_RATE_HZ);
++
++        while (dmaOverflows == overflowSnapshot && !invalidData) {
++            uint32_t bytesRead = 0;
++            esp_err_t err = adc_continuous_read(
++                handle, bytes, sizeof(bytes), &bytesRead, 50);
++
++            if (err == ESP_ERR_TIMEOUT) continue;
++
++            if (err != ESP_OK) {
++                Serial.printf("ADC read: %s\n", esp_err_to_name(err));
++                break;
++            }
++
++            if (dmaOverflows != overflowSnapshot) break;
++            if (bytesRead % SOC_ADC_DIGI_RESULT_BYTES != 0) break;
++
++            for (size_t i = 0; i < bytesRead; i += SOC_ADC_DIGI_RESULT_BYTES) {
++                const auto* data =
++                    reinterpret_cast<const adc_digi_output_data_t*>(&bytes[i]);
++                uint32_t channel = data->type1.channel;
++                uint32_t raw = data->type1.data;
++
++                if (channel != ADC_CHANNEL || raw > 4095) {
++                    invalidData = true;
++                    break;
++                }
++
++                frame.raw[used++] = (uint16_t)raw;
++                ++totalSamples;
++
++                if (used == FRAME_SAMPLES) {
++                    if (dmaOverflows != overflowSnapshot) break;
++
++                    // Observed conversion delivery rate over a ~2 s window.
++                    uint64_t now = esp_timer_get_time();
++                    uint64_t elapsed = now - rateWindowStart;
++                    if (elapsed >= 2000000ULL) {
++                        observedRate = (uint32_t)(
++                            (totalSamples - rateWindowSamples) * 1000000ULL /
++                            elapsed);
++                        rateWindowSamples = totalSamples;
++                        rateWindowStart = now;
++                    }
++
++                    frame.frame = frameNumber++;
++                    frame.streamId = epoch;
++                    frame.startUs = streamStartUs + (uint32_t)(
++                        (totalSamples - FRAME_SAMPLES) * 1000000ULL / TIMEBASE_HZ);
++                    frame.dmaOverflows = overflowSnapshot;
++                    frame.queueDrops = queueDrops;
++                    frame.observedRate = observedRate;
++
++                    if (xQueueSend(frameQueue, &frame, 0) != pdTRUE) {
++                        // Drop this complete frame; consecutive frame IDs reveal gaps.
++                        ++queueDrops;
++                    }
++                    used = 0;
++                }
++            }
++
++            // Do not continue with a partially filled frame after an overflow.
++            if (dmaOverflows != overflowSnapshot) break;
++        }
++
++        ESP_ERROR_CHECK(adc_continuous_stop(handle));
++        ESP_ERROR_CHECK(adc_continuous_deinit(handle));
++        Serial.println("Restarting ADC DMA; stream discontinuity");
++        vTaskDelay(pdMS_TO_TICKS(10));
++    }
++}
++
++// ================= WEBSOCKET ======================
++void webSocketEvent(WStype_t type, uint8_t *payload, size_t length) {
++    if (type == WStype_CONNECTED) {
++        Serial.println("WebSocket server connected");
++    } else if (type == WStype_DISCONNECTED) {
++        Serial.println("WebSocket server disconnected");
++    } else if (type == WStype_TEXT) {
++        Serial.print("Server: ");
++        Serial.write(payload, length);
++        Serial.println();
++    }
++}
++
++void sendFrame(const ScopeFrame& f) {
++    // All t[] values are nominal microseconds within the frame.
++    // v[] contains input voltage in calibrated millivolts (including divider gain).
++    packet = "{\"device\":\"ESP32-SCOPE-01\",\"mode\":\"ADC_DMA\",\"channel\":1";
++    packet += ",\"frame\":";              packet += f.frame;
++    packet += ",\"stream_id\":";          packet += f.streamId;
++    packet += ",\"frame_start_us\":";     packet += f.startUs;
++    packet += ",\"sample_count\":";       packet += (unsigned int)FRAME_SAMPLES;
++    packet += ",\"sample_rate\":";        packet += TIMEBASE_HZ;
++    packet += ",\"sample_rate_target\":"; packet += ADC_SAMPLE_RATE_HZ;
++    packet += ",\"observed_sample_rate\":"; packet += f.observedRate;
++    packet += ",\"timing\":\"nominal\"";
++    packet += ",\"dma_overflows\":";      packet += f.dmaOverflows;
++    packet += ",\"queue_drops\":";        packet += f.queueDrops;
++    packet += ",\"send_failures\":";      packet += sendFailures;
++
++    packet += ",\"t\":[";
++    for (size_t i = 0; i < FRAME_SAMPLES; ++i) {
++        if (i) packet += ',';
++        packet += (uint32_t)(i * 1000000ULL / TIMEBASE_HZ);
++    }
++
++    packet += "],\"v\":[";
++    for (size_t i = 0; i < FRAME_SAMPLES; ++i) {
++        if (i) packet += ',';
++        packet += voltageLUT[f.raw[i]];
++    }
++
++    if (SEND_RAW_ADC) {
++        packet += "],\"raw\":[";
++        for (size_t i = 0; i < FRAME_SAMPLES; ++i) {
++            if (i) packet += ',';
++            packet += f.raw[i];
++        }
++    }
++
++    packet += "]}";
++
++    if (!webSocket.sendTXT(packet)) {
++        ++sendFailures;
++        Serial.println("WebSocket send failed");
++    }
++}
++
++// ================= SETUP ==========================
++void setup() {
++    Serial.begin(115200);
++    delay(500);
++
++    Serial.print("Chip model: ");
++    Serial.println(ESP.getChipModel());
++    Serial.print("Chip revision: ");
++    Serial.println(ESP.getChipRevision());
++
++    packet.reserve(12000);
++    setupCalibration();
++
++    if (ENABLE_TEST_SIGNAL) {
++        if (ledcAttach(PWM_PIN, TEST_FREQUENCY_HZ, 10)) {
++            ledcWrite(PWM_PIN, 512);
++            Serial.println("Test PWM started on GPIO25 (100 Hz)");
++        } else {
++            Serial.println("PWM initialization failed");
++        }
++    }
++
++    WiFi.mode(WIFI_STA);
++    if (USE_STATIC_IP && !WiFi.config(ESP32_IP, GATEWAY, SUBNET)) {
++        Serial.println("Static IP configuration failed");
++    }
++    WiFi.setAutoReconnect(true);
++    WiFi.setSleep(false);
++    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
++    Serial.println("Connecting to local Wi-Fi");
++
++    webSocket.begin(LAPTOP_IP, LAPTOP_PORT, WS_PATH);
++    webSocket.onEvent(webSocketEvent);
++    webSocket.setReconnectInterval(3000);
++
++    frameQueue = xQueueCreate(QUEUE_FRAMES, sizeof(ScopeFrame));
++    if (!frameQueue) {
++        Serial.println("Frame queue allocation failed");
++        while (true) delay(1000);
++    }
++
++    if (xTaskCreatePinnedToCore(
++        adcTask, "ScopeADC", 4096, nullptr, 2, nullptr, 1) != pdPASS) {
++        Serial.println("ADC task creation failed");
++        while (true) delay(1000);
++    }
++}
++
++// ================= MAIN LOOP ======================
++void loop() {
++    static bool wasConnected = false;
++    bool wifiConnected = WiFi.status() == WL_CONNECTED;
++
++    if (wifiConnected != wasConnected) {
++        wasConnected = wifiConnected;
++
++        if (wifiConnected) {
++            Serial.print("ESP32 IP: ");
++            Serial.println(WiFi.localIP());
++            Serial.printf("Laptop WebSocket: ws://%s:%u%s\n",
++                LAPTOP_IP, (unsigned int)LAPTOP_PORT, WS_PATH);
++        } else {
++            webSocket.disconnect();
++            Serial.println("Wi-Fi disconnected");
++        }
++    }
++
++    if (wifiConnected) webSocket.loop();
++
++    ScopeFrame frame;
++    if (xQueueReceive(frameQueue, &frame, 0) == pdTRUE) {
++        if (wifiConnected && webSocket.isConnected()) {
++            sendFrame(frame);
++        }
++        // While disconnected, discard frames instead of accumulating stale data.
++    }
++
++    delay(1);
++}

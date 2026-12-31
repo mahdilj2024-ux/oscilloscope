@@ -1479,3 +1479,65 @@ html, body {
   border: 1px solid #2d3036;
   border-top: none;
 }
+
+
+/* DIFF: hardware-specific identity and compact live network diagnostics. */
+.scope-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 21px;
+  font-weight: 800;
+  letter-spacing: -0.5px;
+  color: #f3f7fa;
+}
+.scope-brand-symbol {
+  display: grid;
+  place-items: center;
+  width: 29px;
+  height: 29px;
+  border: 1px solid #5bd5bf;
+  border-radius: 8px;
+  background: #153e38;
+  color: #89ebd9;
+  font-size: 25px;
+}
+.scope-brand-accent { color: #82e7d4; }
+.scope-header-mode {
+  padding-right: 0;
+  color: #abd7cf;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .08em;
+}
+.scope-menu-brand { color: #82e7d4; justify-content: center; }
+.scope-menu-brand .lcd-brand-ks { color: #82e7d4; }
+.scope-network-status {
+  padding: 9px 22px;
+  background: #19262b;
+  border-top: 1px solid #40524f;
+  border-bottom: 1px solid #10171c;
+  color: #d4e2e6;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.scope-status-row, .scope-status-details {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 22px;
+}
+.scope-status-details { margin-top: 5px; color: #9fb3ba; font-size: 11px; }
+#scope-link-state {
+  padding: 4px 8px;
+  border: 1px solid currentColor;
+  border-radius: 5px;
+  font-weight: 700;
+  letter-spacing: .04em;
+}
+#scope-link-state[data-state="live"] { color: #76efbc; }
+#scope-link-state[data-state="waiting"] { color: #ffda8a; }
+#scope-link-state[data-state="offline"] { color: #ff9f9f; }
+#scope-last-error { color: #ffb0a5; overflow-wrap: anywhere; max-width: 100%; }
+.scope-chassis button:disabled { opacity: .48; cursor: not-allowed; }
+.scope-chassis button:disabled:active { transform: none; }

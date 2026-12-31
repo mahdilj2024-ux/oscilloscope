@@ -1,96 +1,314 @@
-# Keysight EDUX1052A Oscilloscope UI
+# ESP32 Scope — اسیلوسکوپ تحت وب
 
-A pixel-accurate, frontend-only web UI replicating the **Keysight EDUX1052A InfiniiVision Digital Storage Oscilloscope** (`50 MHz`, `1 GSa/s`) front panel, built to connect cleanly to any custom backend.
+این پروژه رابط گرافیکی اسیلوسکوپ را روی لپ‌تاپ اجرا می‌کند و داده‌های واقعی برد **ESP32-D0WD-V3** را از طریق شبکه محلی نمایش می‌دهد. رابط قبلی HTML/CSS/JavaScript حفظ شده و یک سرور Node.js برای دریافت داده اضافه شده است.
 
-## Features
+<!-- DIFF: بازنویسی راهنما برای اتصال واقعی ESP32 و روش اجرای پروژه. -->
 
-- **Authentic Front Panel**: Matte-black recessed LCD bezel, `KEYSIGHT EDUX1052A` / `MEGAZoom InfiniiVision` header, physical `Back` + 6 softkey buttons, and bottom BNC apron (`Gen Out`, `1`, `2`, `Ext Trig`, `Demo / Probe Comp`, USB port, and power switch).
-- **High-DPI LCD Display**: 10×8 graticule with center crosshair sub-ticks, dashed trigger & horizontal reference lines, channel markers, phosphor-glow CH1 (yellow) and CH2 (green) waveforms, floating DVM overlay, `Analyze` softkey menu, and bottom measurement bar.
-- **Interactive Controls**:
-  - **Rotary Knobs**: Scroll with mouse wheel or click-and-drag vertically to turn; click to push (`Push Fine`, `Push Zero`, `Push to Select`, `Push for 50%`).
-  - **Backlit Hardware Buttons**: `Run / Stop` (green/red), `1`, `2`, `Math`, `Intensity` LED, plus all `Measure`, `Horizontal`, `Vertical`, and `Trigger` controls.
-- **Zero-Dependency Frontend**: Pure HTML, CSS, and vanilla JavaScript — ready for WebSocket, REST, Electron, or PyWebView backends.
+## ۱. معماری سیستم
 
-## Quick Start
+```text
+Signal / GPIO34
+       |
+       v
+ESP32 ADC1 + DMA (firmware)
+       |
+       | Wi-Fi / WebSocket / JSON
+       | ws://LAPTOP_IP:8082/esp32
+       v
+Laptop: Node.js server.js
+       |
+       | ws://LAPTOP_IP:8082/ui
+       v
+Browser: HTML + CSS + JS + Canvas
+```
 
-Open `index.html` directly in your browser, or serve the folder locally:
+- برد به Wi-Fi معمولی (Station Mode) متصل می‌شود؛ Access Point ایجاد نمی‌کند.
+- سایت و سرور روی لپ‌تاپ اجرا می‌شوند، نه روی ESP32.
+- لپ‌تاپ و ESP32 باید در یک شبکه محلی باشند و ارتباط مستقیم بین آن‌ها مجاز باشد.
+- فعلاً یک کانال اندازه‌گیری (CH1 / ADC1 / GPIO34) و یک ESP32 پشتیبانی می‌شوند.
+- سرور به‌طور هم‌زمان HTTP و WebSocket را روی یک پورت ارائه می‌کند.
+- برای اجرای سایت پس از نصب وابستگی‌ها به اینترنت نیاز نیست. هیچ LCD، کانکتور BNC یا پراب آماده‌ای برای نمایش داده در مرورگر لازم نیست.
+
+## ۲. پیش‌نیازها
+
+| مورد | توضیح |
+| --- | --- |
+| سخت‌افزار | ESP32-D0WD-V3 و لپ‌تاپ Windows |
+| شبکه | مودم یا روتر مشترک (Wi-Fi 2.4 GHz برای ESP32 کلاسیک) |
+| نرم‌افزار لپ‌تاپ | Node.js نسخه 22 یا بالاتر پیشنهاد می‌شود (حداقل 20) و npm |
+| مرورگر | Chrome، Edge، Firefox یا مرورگر مدرن |
+| نرم‌افزار برد | Arduino IDE، بسته Espressif ESP32 سری 3.x و کتابخانه WebSockets از Markus Sattler |
+| وابستگی سرور | بسته npm به نام ws (نسخه تعریف‌شده در package.json) |
+
+دانلود رسمی Node.js: https://nodejs.org/
+
+کتابخانه WebSockets برای Arduino و پکیج ws برای Node.js **دو وابستگی مستقل** هستند. نصب npm روی لپ‌تاپ کتابخانه Arduino را نصب نمی‌کند. WiFi.h و هدرهای ADC و DMA همراه بسته مناسب برد ESP32 هستند.
+
+## ۳. اجرای سایت در ویندوز
+
+فایل ZIP را از حالت فشرده خارج کنید. در PowerShell وارد همان پوشه‌ای شوید که فایل package.json و server.js در آن قرار دارد:
 
 ```powershell
-python -m http.server 8080
+cd "C:\path\to\oscilloscope-esp32"
+node --version
+npm --version
+npm install
+npm start
 ```
 
-Then open `http://localhost:8080` in your browser.
+مسیر نمونه را با مسیر واقعی پروژه جایگزین کنید. npm install معمولاً فقط بار اول یا پس از تغییر package.json لازم است. اگر PowerShell اجرای npm.ps1 را محدود کرده است، بدون تغییر سیاست امنیتی از npm.cmd استفاده کنید:
 
-## Project Structure
+```powershell
+npm.cmd install
+npm.cmd start
+```
 
-- `index.html` — Front-panel markup
-- `styles.css` — Hardware chassis, LCD, knobs, backlit buttons, and BNC styling
-- `oscilloscope-api.js` — `window.OscilloscopeAPI` bridge and optional WebSocket client
-- `display.js` — High-DPI `<canvas>` waveform/graticule renderer and LCD DOM sync
-- `controls.js` — Button, softkey, rotary knob, and responsive viewport scaling bindings
+خروجی مورد انتظار پس از راه‌اندازی (IP نمونه):
 
-## Backend Integration
+```text
+Browser: http://localhost:8082
+LAN: http://192.168.1.100:8082 | ESP32: ws://192.168.1.100:8082/esp32
+Waiting for ESP32. Ctrl+C to stop.
+```
 
-### JavaScript API (`window.OscilloscopeAPI`)
+در مرورگر لپ‌تاپ وارد آدرس زیر شوید:
 
-Listen to all user interactions on the front panel:
+```text
+http://localhost:8082
+```
+
+تا وقتی برد وصل نشده است عبارت WAITING FOR ESP32 را می‌بینید. برای اجرای این نسخه نباید index.html را با دوبار کلیک باز کنید یا از Live Server، Python http.server یا سرور استاتیک دیگری به‌جای Node.js استفاده کنید. ترمینال سرور باید باز بماند. برای توقف سرور Ctrl+C بزنید.
+
+## ۴. پیدا کردن IP لپ‌تاپ و تنظیم ESP32
+
+در PowerShell یا CMD دستور زیر را اجرا کنید:
+
+```powershell
+ipconfig
+```
+
+مقدار IPv4 Address در آداپتور Wi-Fi یا Ethernet متصل به شبکه مشترک را پیدا کنید؛ برای مثال 192.168.1.100. آدرس 127.0.0.1 یا localhost در کد ESP32 اشتباه است، زیرا به خود برد اشاره می‌کند.
+
+در تنظیمات ابتدای فایل Arduino خود، مقادیر متناظر با موارد زیر را تغییر دهید:
+
+```cpp
+const char* WIFI_SSID = "YourWiFiName";       // DIFF: نام وای‌فای خودتان
+const char* WIFI_PASSWORD = "YourPassword"; // DIFF: رمز وای‌فای خودتان
+const char* LAPTOP_IP = "192.168.1.100";      // DIFF: IPv4 لپ‌تاپ
+const uint16_t LAPTOP_PORT = 8082;           // DIFF: پورت سرور
+const char* WS_PATH = "/esp32";              // DIFF: مسیر دریافت ESP32
+```
+
+نام متغیرها را مطابق اسکچ موجود خودتان تنظیم کنید. IP مثال بالا را عیناً کپی نکنید. ارتباط در Firmware با کتابخانه WebSocketsClient برقرار می‌شود:
+
+```cpp
+// DIFF: ESP32 connects to the existing Wi-Fi, not as an access point.
+// این بخش نمونه تنظیم اتصال است، نه کل Firmware.
+WiFi.mode(WIFI_STA);
+WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+// پس از WL_CONNECTED:
+webSocket.begin(LAPTOP_IP, LAPTOP_PORT, WS_PATH);
+webSocket.setReconnectInterval(2000);
+```
+
+webSocket باید از نوع WebSocketsClient باشد و webSocket.loop() باید در حلقه یا تسک شبکه مرتب اجرا شود. فریم JSON را با sendTXT ارسال کنید. اگر کد قبلی همین تنظیمات را دارد نیاز به تغییر الگوریتم ADC/DMA نیست.
+
+اگر IP لپ‌تاپ بعداً عوض شد، همان IP جدید را در کد برد جایگزین کنید و دوباره Upload کنید. Frontend آدرس سرور را خودکار از URL مرورگر تشخیص می‌دهد؛ هیچ IP ثابتی در JavaScript لازم نیست.
+
+### تغییر پورت سرور
+
+مقدار پیش‌فرض در ابتدای server.js مشخص شده است:
 
 ```js
-window.OscilloscopeAPI.onEvent((evt) => {
-  // evt.type: "button" | "softkey" | "knob_turn" | "knob_push"
-  console.log("UI Event:", evt);
-});
+const HOST = process.env.SCOPE_HOST || "0.0.0.0";
+const PORT = Number(process.env.SCOPE_PORT || 8082);
+const ESP_PATH = "/esp32";
+const UI_PATH = "/ui";
 ```
 
-Push live data from your backend to the UI:
+0.0.0.0 یعنی پذیرش اتصال از رابط‌های شبکه لپ‌تاپ، نه IP قابل وارد کردن در کد ESP32. در صورت اشغال پورت می‌توانید بدون ویرایش فایل، پورت را در PowerShell تغییر دهید:
+
+```powershell
+$env:SCOPE_PORT = "8081"
+npm start
+```
+
+در این صورت پورت Firmware و آدرس مرورگر هم باید 8081 باشند.
+
+### فایروال ویندوز
+
+فقط روی یک شبکه محلی مورد اعتماد، اجازه ارتباط ورودی Node.js روی پورت سرور را برای شبکه Private بدهید. اگر Windows Defender Firewall پنجره مجوز نشان داد، Private networks را انتخاب کنید. فایروال را کاملاً غیرفعال نکنید و پورت را روی اینترنت عمومی فوروارد نکنید.
+
+## ۵. پروتکل ارسال داده
+
+ارتباط از نوع WebSocket معمولی (RFC 6455)، نه Socket.IO، MQTT یا HTTP POST است.
+
+| کاربرد | آدرس نمونه |
+| --- | --- |
+| سایت روی لپ‌تاپ | http://localhost:8082 |
+| سایت از دستگاه دیگر در LAN | http://192.168.1.100:8082 |
+| ارسال داده برد | ws://192.168.1.100:8082/esp32 |
+| ارتباط داخلی Frontend | ws://192.168.1.100:8082/ui |
+| وضعیت تشخیصی سرور | http://localhost:8082/health |
+
+### قالب فریم ESP32
+
+نمونه کوچک چهار نقطه‌ای صرفاً برای توضیح قرارداد JSON؛ برد معمولاً 512 نمونه در هر فریم می‌فرستد:
+
+```json
+{
+  "device": "ESP32-SCOPE-01",
+  "mode": "ADC_DMA",
+  "channel": 1,
+  "frame": 42,
+  "stream_id": 1,
+  "frame_start_us": 123456,
+  "sample_count": 4,
+  "sample_rate": 20000,
+  "sample_rate_target": 20000,
+  "observed_sample_rate": 19980,
+  "timing": "nominal",
+  "dma_overflows": 0,
+  "queue_drops": 0,
+  "send_failures": 0,
+  "t": [0, 50, 100, 150],
+  "v": [100, 1500, 2800, 1500],
+  "raw": [124, 1861, 3474, 1861]
+}
+```
+
+| فیلد | واحد / نقش | الزامی |
+| --- | --- | --- |
+| device | رشته شناسه برد | بله |
+| channel | عدد 1 | بله |
+| frame | شمارنده صحیح نامنفی فریم | بله |
+| sample_count | تعداد نمونه‌های فریم (2 تا 8192) | بله |
+| sample_rate | نمونه بر ثانیه؛ نرخ اعلام‌شده برای محور زمان | بله |
+| t | زمان نسبی نمونه‌ها بر حسب میکروثانیه، صعودی | بله |
+| v | ولتاژ ورودی گزارش‌شده Firmware بر حسب میلی‌ولت | بله |
+| raw | آرایه کدهای 12 بیتی ADC، از 0 تا 4095 | خیر |
+| mode | شیوه نمونه‌برداری، مثل ADC_DMA | خیر |
+| stream_id | شناسه صحیح نامنفی دوره نمونه‌برداری | خیر |
+| frame_start_us | زمان آغاز فریم طبق ساعت برد، میکروثانیه | خیر |
+| sample_rate_target | نرخ هدف ADC، نمونه بر ثانیه | خیر |
+| observed_sample_rate | نرخ تقریبی مشاهده‌شده؛ 0 یعنی هنوز در دسترس نیست | خیر |
+| timing | nominal یعنی زمان‌بندی اسمی | خیر |
+| dma_overflows | شمارنده سرریز ADC/DMA | خیر |
+| queue_drops | شمارنده فریم‌های ازدست‌رفته در صف | خیر |
+| send_failures | شمارنده خطاهای ارسال | خیر |
+
+طول t، v و raw (در صورت ارسال) باید برابر sample_count باشد. t و raw باید عدد صحیح، و v عدد متناهی باشد. فریم‌ها باید به شکل **پیام متنی JSON** ارسال شوند، نه باینری. سقف پیام ورودی 256 KiB است. داده ناقص یا نامعتبر رد می‌شود و در /health و نوار وضعیت شمارش می‌شود.
+
+سرور فریم اعتبارسنجی‌شده را در پیامی از نوع scope_frame به مرورگر می‌فرستد. پیام bridge_status نیز وضعیت اتصال، زمان آخرین فریم و شمارنده‌های خطا را اعلام می‌کند. سرور آخرین فریم را در حافظه نگه می‌دارد و با اتصال مرورگر جدید آن را ارسال می‌کند.
+
+## ۶. نحوه استفاده از سایت
+
+| کنترل | عملکرد واقعی |
+| --- | --- |
+| Run / Stop | ادامه نمایش زنده یا ثابت نگه داشتن فریم فعلی |
+| Single | دریافت یک فریم بعدی و ثابت کردن نمایش |
+| Auto Scale | تنظیم مقیاس زمان، ولتاژ و سطح تریگر بر اساس فریم قابل مشاهده |
+| Default Setup | بازگشت به تنظیمات اولیه نمایش؛ ارتباط شبکه حفظ می‌شود |
+| Horizontal Timebase | تغییر ثانیه بر تقسیم (s/div) |
+| Horizontal Position | جابه‌جایی محل نمایش در زمان |
+| CH1 Scale | تغییر ولت بر تقسیم (V/div) |
+| CH1 Position | جابه‌جایی عمودی مسیر و نشانگر صفر |
+| Trigger Level | تنظیم سطح تریگر صعودی نرم‌افزاری برای هم‌ترازی موج؛ کلیک روی پیچ سطح را به میانه Vmin و Vmax می‌برد |
+| DVM / Mode | جابه‌جایی بین Frequency، Pk-Pk، RMS، Average، Minimum و Maximum |
+| Transparent | شفافیت پنجره DVM |
+| Save CSV | دانلود فریم قابل مشاهده با ستون time_us، voltage_v و raw_adc (اگر موجود باشد) |
+
+پیچ‌ها با چرخ ماوس یا کلیک و کشیدن عمودی تنظیم می‌شوند. بعضی پیچ‌ها با کلیک تکی به صفر یا سطح میانه بازمی‌گردند.
+
+- **LIVE**: آخرین داده واقعی دریافت شده و نمایش در حالت Run است.
+- **WAITING FOR ESP32**: سرور آماده است ولی ESP32 متصل نیست.
+- **SERVER OFFLINE**: مرورگر به سرور وصل نیست؛ تلاش برای اتصال مجدد خودکار است.
+- **NO RECENT DATA**: برد متصل است ولی بیش از حدود 2.5 ثانیه فریم معتبر دریافت نشده.
+- **DISPLAY PAUSED / SINGLE ARMED**: توقف محلی نمایش یا انتظار برای یک فریم.
+- **LAST CAPTURE**: شکل موج باقی‌مانده از آخرین دریافت است، نه داده زنده.
+
+نوار وضعیت تعداد فریم‌های دریافت‌شده (RX)، فریم‌های ردشده، شکاف‌های شماره فریم مشاهده‌شده در همان مرورگر و شمارنده‌های اختیاری Firmware را نشان می‌دهد. این شمارنده‌ها الزاماً با هم برابر نیستند: برای مثال مرورگر کند ممکن است فریم‌هایی را برای حفظ پاسخ‌گویی نمایش ندهد. سرور تاریخچه دائمی نگه نمی‌دارد.
+
+### نحوه محاسبه اندازه‌گیری‌ها
+
+- تبدیل ولتاژ: V = v / 1000؛ بهره تقسیم مقاومتی اگر در Firmware اعمال شده است، در سایت دوباره اعمال نمی‌شود.
+- تبدیل زمان: t(s) = (t[i] - t[0]) / 1000000.
+- Vpp = Vmax - Vmin.
+- RMS = sqrt(sum(V[i]^2) / N)، شامل مؤلفه DC.
+- Average = sum(V[i]) / N.
+- Frequency = 1 / متوسط فاصله عبورهای صعودی متوالی با آستانه هیسترزیس. اگر تعداد دوره‌ها کافی نباشد یا عبورها نامنظم باشند، مقدار -- نشان داده می‌شود.
+- محور افقی Canvas بر اساس t و مقیاس واقعی ثانیه/تقسیم رسم می‌شود. بخش خارج از فریم خالی می‌ماند و فریم‌ها به‌صورت مصنوعی به هم متصل نمی‌شوند.
+- تریگر برای نمایش نرم‌افزاری است؛ شروع نمونه‌برداری ADC را کنترل نمی‌کند.
+
+با نرخ اسمی 20 kS/s، فاصله اسمی نمونه‌ها 50 µs است و فریم 512 نمونه‌ای حدود 25.6 ms داده دارد. این نرخ، رزولوشن 12 بیتی و مقیاس نمایش به معنای دقت کالیبره‌شده، پهنای باند 20 kHz یا عملکرد یک اسیلوسکوپ آزمایشگاهی نیستند. نرخ observed صرفاً یک تخمین است و فرکانس قابل اعتماد معمولاً بسیار کمتر از 10 kHz خواهد بود. دقت واقعی به ADC، نویز، نرخ نمونه‌برداری، فیلتر ضد alias و مدار ورودی وابسته است.
+
+## ۷. سیم‌کشی و محدودیت ایمنی
+
+نیازی به پراب تجاری یا BNC برای شروع با سیگنال کم‌ولتاژ ندارید. اگر Firmware قبلی خروجی PWM آزمایشی روی GPIO25 ایجاد می‌کند، برای آزمایش اولیه می‌توان پس از بررسی ولتاژ، GPIO25 را با یک مقاومت سری حدود 1 kΩ به GPIO34 همان برد وصل کرد. زمین دو مدار کم‌ولتاژ ایزوله باید مرجع مشترک داشته باشد. اگر از منبع خارجی استفاده می‌کنید، ابتدا سطح سیگنال را مشخص کنید.
+
+**ورودی ESP32 برای ولتاژ بالا طراحی نشده است.** از اتصال مستقیم ولتاژ منفی، برق شهر، ولتاژ بالاتر از 3.3 V یا مدار بدون ایزولاسیون اطمینان‌یافته به GPIO خودداری کنید. محدوده خطی ADC می‌تواند کمتر از 3.3 V باشد و به تنظیم تضعیف و مدل برد وابسته است. برای اندازه‌گیری دامنه‌های دیگر، مدار ورودی محافظت‌شده، تضعیف، بایاس و کالیبراسیون جداگانه لازم است. شکل کانکتورها در سایت صرفاً نمای گرافیکی است و به معنای وجود آن‌ها در سخت‌افزار نیست.
+
+## ۸. عیب‌یابی
+
+| مشکل | راه‌حل |
+| --- | --- |
+| npm یا node شناخته نمی‌شود | Node.js را نصب کنید و PowerShell جدید باز کنید. |
+| npm install خطای شبکه دارد | دسترسی شبکه به رجیستری npm را بررسی کنید؛ پس از یک نصب موفق سایت آفلاین کار می‌کند. |
+| EADDRINUSE | سرور دیگری روی پورت 8082 فعال است؛ آن را متوقف کنید یا پورت را در هر دو طرف تغییر دهید. |
+| مرورگر SERVER OFFLINE است | npm start را اجرا کنید؛ صفحه را از آدرس HTTP خود Node.js باز کنید. |
+| WAITING FOR ESP32 باقی می‌ماند | IP لپ‌تاپ، پورت، /esp32، اتصال Wi-Fi، فایروال Private و Serial Monitor را بررسی کنید. از Guest Wi-Fi یا شبکه دارای AP Isolation استفاده نکنید. |
+| برد وصل است اما هیچ داده‌ای نیست | بررسی کنید Firmware فریم JSON را با sendTXT می‌فرستد و webSocket.loop() مرتب اجرا می‌شود. |
+| rejected افزایش می‌یابد | /health و ترمینال سرور را برای lastError بررسی کنید؛ واحدها، نام فیلدها و طول آرایه‌ها باید مطابق قرارداد باشند. |
+| فرکانس -- است | فریم باید دست‌کم دو عبور صعودی پایدار داشته باشد؛ نرخ نمونه‌برداری یا طول فریم را متناسب با سیگنال در Firmware تنظیم کنید. |
+| موج خارج از نمایش است | Auto Scale بزنید، سطح تریگر و Position را بررسی کنید. |
+| خطای esp_adc/adc_continuous.h | کتابخانه جداگانه Arduino نیست؛ در Arduino IDE برد ESP32 Dev Module را از بسته esp32 by Espressif Systems سری 3.x انتخاب کنید. بسته Arduino ESP32 Boards یا نسخه قدیمی 2.x ممکن است این هدر را نداشته باشد. اگر بسته 3.x انتخاب شده ولی هدر موجود نیست، نصب بسته را بررسی/ترمیم کنید. |
+| خطای WebSocketsClient.h | کتابخانه WebSockets از Markus Sattler را در Library Manager نصب کنید. |
+| COM در Arduino IDE دیده نمی‌شود | کابل USB دیتادار، Device Manager و درایور مبدل USB به UART روی برد را بررسی کنید. |
+
+### تشخیص وضعیت
+
+پس از اجرای Node.js، آدرس http://localhost:8082/health را باز کنید. deviceConnected وضعیت سوکت برد، receiving دریافت اخیر فریم معتبر، framesReceived تعداد فریم‌های معتبر و rejectedFrames تعداد نمونه‌فریم‌های ردشده را نشان می‌دهند.
+
+## ۹. ساختار پروژه و تغییرات
+
+```text
+oscilloscope-esp32/
+  index.html            رابط و وضعیت اتصال
+  styles.css            ظاهر رابط و استایل نوار وضعیت
+  oscilloscope-api.js   WebSocket مرورگر، پردازش داده و اندازه‌گیری
+  display.js            رسم موج با زمان واقعی
+  controls.js           کنترل نمایش و گرفتن CSV
+  server.js             سرور HTTP و WebSocket (جدید)
+  package.json          وابستگی ws و دستور npm start (جدید)
+  README.md             راهنمای کامل پروژه
+  changes.diff          اختلاف دقیق فایل‌ها نسبت به ZIP اصلی
+  .gitignore
+```
+
+بخش‌های افزوده یا تغییرکرده در فایل‌های JS با `// DIFF:`، در HTML با `<!-- DIFF: ... -->` و در CSS با `/* DIFF: ... */` مشخص شده‌اند. package.json یک فایل کاملاً جدید است؛ چون JSON استاندارد از کامنت پشتیبانی نمی‌کند، کامنت DIFF داخل آن قرار نگرفته است. changes.diff تغییرات دقیق خط‌به‌خط را نشان می‌دهد.
+
+رابط قبلی و ساختار کلی فایل‌ها حفظ شده‌اند، اما سازوکار نمایش موج ساختگی حذف شده، مشخصات دستگاه متناسب با ESP32 تغییر کرده و وضعیت CH2 و قابلیت‌های پیاده‌سازی‌نشده غیرفعال شده‌اند.
+
+### JavaScript API
+
+رابط window.OscilloscopeAPI باقی مانده است. اتصال پیش‌فرض با مسیر /ui از همان میزبان و پورت صفحه برقرار می‌شود. اتصال دستی در کنسول مرورگر هم ممکن است:
 
 ```js
-// Update waveform traces (arrays of voltage samples)
-window.OscilloscopeAPI.setWaveforms({
-  ch1: floatArrayOfVolts,
-  ch2: floatArrayOfVolts,
-  math: null
-});
-
-// Update bottom measurement bar
-window.OscilloscopeAPI.setMeasurements([
-  { name: "Freq(1):", value: "1.0001kHz" },
-  { name: "Pk-Pk(1):", value: "2.59V" },
-  { name: "Phase(1→2):", value: "91.79°" }
-]);
-
-// Update floating DVM overlay
-window.OscilloscopeAPI.setDvm({
-  visible: true,
-  transparent: false,
-  digits: "1.00",
-  modeLabel: "Frequency",
-  unit: "kHz",
-  subValue: "999.98Hz"
-});
-
-// Update on-screen softkey menu
-window.OscilloscopeAPI.setSoftkeys("Analyze", [
-  { label: "Features", value: "DVM", active: true, icon: "dvm" },
-  { label: "Source", value: "1" },
-  { label: "Mode", value: "Frequency", icon: "cycle" },
-  { label: "Transparent", checkbox: true, checked: false },
-  { label: "Auto Range", checkbox: true, checked: false, disabled: true },
-  { empty: true }
-]);
+window.OscilloscopeAPI.connectWebSocket("ws://localhost:8082/ui");
+window.OscilloscopeAPI.onEvent(event => console.log(event));
+window.OscilloscopeAPI.getState();
 ```
 
-### WebSocket Protocol
+متدهای setState، setWaveforms، setMeasurements، setDvm، setSoftkeys و onStateChange برای توسعه رابط حفظ شده‌اند. UI رویدادهای کنترلی را به شکل ui_event ارسال می‌کند، اما سرور فعلی آن‌ها را به برد منتقل نمی‌کند.
 
-Connect automatically by passing `?ws=ws://localhost:8765` in the URL, or call:
+## ۱۰. محدودیت‌های نسخه
 
-```js
-window.OscilloscopeAPI.connectWebSocket("ws://localhost:8765");
-```
+- CH2، FFT، ورودی تریگر خارجی، کنترل واقعی Wave Gen، تغییر نرخ ADC و تغییر تنظیمات سخت‌افزاری از سایت هنوز پشتیبانی نمی‌شوند.
+- Run/Stop و Single فقط بر نحوه نمایش در مرورگر اثر می‌گذارند؛ Firmware در پس‌زمینه نمونه‌برداری را ادامه می‌دهد.
+- اتصال WebSocket فعلاً بدون TLS و احراز هویت است و صرفاً برای LAN خصوصی طراحی شده است. برای دسترسی از اینترنت نیاز به طراحی امنیتی جداگانه دارید.
+- اسکچ در پوشه ESP32_D0WD_V3_Scope قرار دارد؛ برای اجرای آن باید همان اسکچ ESP32 با قرارداد JSON بالا را روی برد Upload کنید.
+- اجرای واقعی روی برد و شبکه کاربر در این مرحله تأیید نشده است. پس از نصب وابستگی‌ها اتصال، نرخ نمونه‌برداری و ولتاژها را با سیگنال کم‌ولتاژ معلوم بررسی کنید.
 
-- **Outbound (UI → Backend)**: `{ "type": "ui_event", "event": { ... } }`
-- **Inbound (Backend → UI)**: JSON objects with `"type"` set to `"state"`, `"waveforms"`, `"measurements"`, `"dvm"`, or `"softkeys"`.
+## توسعه‌دهنده اولیه
 
-## Author
-
-- **mayimhamid**
+**mayimhamid** — رابط گرافیکی اولیه.

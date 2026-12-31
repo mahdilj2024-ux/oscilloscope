@@ -1,0 +1,15 @@
+{
+  "name": "esp32-scope",
+  "version": "1.1.0",
+  "private": true,
+  "description": "LAN oscilloscope receiver for ESP32 ADC + DMA and the existing web frontend",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "ws": "^8.23.4"
+  }
+}

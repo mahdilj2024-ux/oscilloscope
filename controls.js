@@ -1,6 +1,6 @@
 /**
  * Front-Panel Controls, Rotary Knobs, Softkey Bindings, and Viewport Scaling
- * for the Keysight EDUX1052A UI.
+ * DIFF: controls operate on the received ESP32 frame.
  */
 (function (global) {
   "use strict";
@@ -23,7 +23,10 @@
     { text: "200.0µs/", val: 200e-6 },
     { text: "500.0µs/", val: 500e-6 },
     { text: "1.00ms/", val: 1e-3 },
-    { text: "2.00ms/", val: 2e-3 }
+    { text: "2.00ms/", val: 2e-3 },
+    // DIFF: wider timebase for slow signals.
+    { text: "5.00ms/", val: 5e-3 },
+    { text: "10.0ms/", val: 10e-3 }
   ];
 
   function fitAssemblyToViewport() {
@@ -69,16 +72,36 @@
 
     if (!item || item.empty || item.disabled) return;
 
-    // Built-in interactive preview behavior for the Analyze / DVM menu
+    // DIFF: one ADC channel, functional DVM controls.
     if (item.label === "Transparent") {
       const next = !item.checked;
       item.checked = next;
       api.setState({ dvm: { transparent: next } });
-    } else if (item.label === "Source") {
-      const nextSrc = item.value === "1" ? "2" : "1";
-      item.value = nextSrc;
-      api.setState({ softkeys: state.softkeys });
+    } else if (item.label === "Mode") {
+      api.cycleDvmMode();
+    } else if (item.label === "Features") {
+      api.setDvm({ visible: !state.dvm.visible });
     }
+  }
+
+  // DIFF: fit the displayed voltage range and approximately two periods.
+  function autoScale() {
+    const c = api.getStateRef().capture;
+    if (!c) return;
+    const m = c.metrics;
+    const midpoint = (m.min + m.max) / 2;
+    const step = SCALE_STEPS.find((s) => s.val >= Math.max(0.05, m.vpp / 6, Math.abs(midpoint) / 3.5))
+      || SCALE_STEPS[SCALE_STEPS.length - 1];
+    const span = c.times[c.times.length - 1] - c.times[0];
+    const preferred = (m.frequency ? Math.min(span, 2 / m.frequency) : span) / 10;
+    const horizontal = TIMEBASE_STEPS.reduce((best, s) =>
+      Math.abs(s.val - preferred) < Math.abs(best.val - preferred) ? s : best);
+    api.setState({
+      channels: { 1: { enabled: true, voltsPerDiv: step.val, scaleText: step.text,
+        offsetDiv: Math.max(-3.5, Math.min(3.5, -midpoint / step.val)) } },
+      timebase: { scaleSecPerDiv: horizontal.val, scaleText: horizontal.text, positionSec: 0, positionText: "0.0s" },
+      trigger: { levelVolts: midpoint, levelText: formatVolts(midpoint) }
+    });
   }
 
   function handleButtonAction(control) {
@@ -86,6 +109,16 @@
 
     const state = api.getStateRef();
     switch (control) {
+      // DIFF: frame freeze, one-shot, auto fit, and CSV export are browser-side.
+      case "single":
+        api.captureNext();
+        break;
+      case "auto-scale":
+        autoScale();
+        break;
+      case "save-usb":
+        api.downloadCapture();
+        break;
       case "run-stop":
         api.setState({ running: !state.running });
         break;
@@ -94,10 +127,12 @@
         break;
       case "ch2":
       case "ch2-indicator":
-        api.setState({ channels: { 2: { enabled: !state.channels[2].enabled } } });
+        // DIFF: CH2 is unavailable without a real second input.
+        if (state.waveforms.ch2) api.setState({ channels: { 2: { enabled: !state.channels[2].enabled } } });
         break;
       case "math":
-        api.setState({ math: { enabled: !state.math.enabled } });
+        // DIFF: do not display invented math traces.
+        if (state.waveforms.math) api.setState({ math: { enabled: !state.math.enabled } });
         break;
       case "default-setup":
         api.resetState();
@@ -171,15 +206,21 @@
       case "ch2-zero":
         api.setState({ channels: { 2: { offsetDiv: 0 } } });
         break;
-      case "trig-50":
-        api.setState({ trigger: { levelVolts: 0, levelText: "0.0mV" } });
+      // DIFF: use the actual captured voltage midpoint for the software trigger.
+      case "trig-50": {
+        const m = api.getStateRef().capture?.metrics;
+        const v = m ? (m.min + m.max) / 2 : 1.65;
+        api.setState({ trigger: { levelVolts: v, levelText: formatVolts(v) } });
         break;
+      }
     }
   }
 
   function bindKnobs() {
     const knobs = document.querySelectorAll(".rotary-knob");
     knobs.forEach((knob) => {
+      // DIFF: skip unavailable CH2 rotary controls.
+      if (knob.disabled) return;
       let angle = 0;
       const cap = knob.querySelector(".knob-cap");
       const knobId = knob.dataset.knob;

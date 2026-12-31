@@ -3,46 +3,51 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Keysight EDUX1052A Digital Storage Oscilloscope</title>
+  <!-- DIFF: identify the actual ESP32 acquisition hardware. -->
+  <title>ESP32 Scope | LAN Oscilloscope</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <div class="viewport-stage" id="viewport-stage">
     <div class="scope-assembly" id="scope-assembly">
       <!-- Main Oscilloscope Chassis -->
-      <div class="scope-chassis" role="application" aria-label="Keysight EDUX1052A Digital Storage Oscilloscope">
+      <div class="scope-chassis" role="application" aria-label="ESP32 Scope LAN Oscilloscope">
 
         <!-- TOP HEADER BAR -->
         <header class="top-header">
           <div class="header-left">
-            <!-- Keysight Red Waveform Logo -->
-            <div class="keysight-brand">
-              <svg class="keysight-wave-svg" viewBox="0 0 64 26" aria-hidden="true">
-                <polyline points="2,14 9,14 13,5 18,22 23,3 28,24 33,4 38,22 43,7 48,18 52,14 62,14"
-                  fill="none" stroke="#e2231a" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
-              </svg>
-              <span class="keysight-wordmark">KEYSIGHT</span>
+            <!-- DIFF: ESP32 identity and realistic target specifications. -->
+            <div class="scope-brand">
+              <span class="scope-brand-symbol" aria-hidden="true">~</span>
+              <span>ESP<span class="scope-brand-accent">Scope</span></span>
             </div>
-            <span class="model-name">EDUX1052A</span>
-            <span class="model-subtitle">Digital Storage Oscilloscope</span>
+            <span class="model-name">ESP32-D0WD-V3</span>
+            <span class="model-subtitle">Wi-Fi Oscilloscope</span>
           </div>
-
           <div class="header-divider"></div>
-
           <div class="header-specs">
-            <span>50 MHz</span>
-            <span>1 GSa/s</span>
+            <span>12-bit ADC</span>
+            <span>20 kS/s target</span>
           </div>
-
-          <div class="header-divider"></div>
-
-          <div class="header-right">
-            <div class="megazoom-logo" aria-label="MEGAZoom">
-              <span class="mz-mega">MEGA</span><span class="mz-z-wrap"><span class="mz-z-ring"></span><span class="mz-z">Z</span></span><span class="mz-oom">oom</span>
-            </div>
-            <div class="infiniivision-logo">InfiniiVision</div>
+          <div class="header-right scope-header-mode">
+            <span>ADC / DMA</span>
+            <span>1 CHANNEL</span>
           </div>
         </header>
+
+        <!-- DIFF: live server/device connection and capture diagnostics. -->
+        <section class="scope-network-status" aria-label="Acquisition status">
+          <div class="scope-status-row">
+            <span id="scope-link-state" data-state="offline" role="status">CONNECTING</span>
+            <span id="scope-device">—</span>
+            <span id="scope-rate">Nominal — · observed —</span>
+            <span id="scope-frame-info">No capture</span>
+          </div>
+          <div class="scope-status-details">
+            <span id="scope-loss">RX 0 · rejected 0 · gaps 0 · DMA — · queue — · send —</span>
+            <span id="scope-last-error" hidden></span>
+          </div>
+        </section>
 
         <!-- MAIN BODY: LEFT LCD BEZEL + RIGHT CONTROL PANEL -->
         <main class="main-body">
@@ -52,21 +57,21 @@
             <div class="lcd-recess">
               <div class="lcd-screen" id="lcd-screen">
 
-                <!-- LCD Top Status Bar -->
+                <!-- DIFF: LCD defaults match one live ADC channel. -->
                 <div class="lcd-topbar">
                   <div class="tb-channels">
                     <div class="tb-ch tb-ch1" id="tb-ch1">
                       <span class="tb-ch-num">1</span>
-                      <span class="tb-ch-val" id="val-ch1-scale">500<span class="unit">mV/</span></span>
+                      <span class="tb-ch-val" id="val-ch1-scale">1.00<span class="unit">V/</span></span>
                     </div>
-                    <div class="tb-ch tb-ch2" id="tb-ch2">
+                    <div class="tb-ch tb-ch2 is-off" id="tb-ch2">
                       <span class="tb-ch-num">2</span>
                       <span class="tb-ch-val" id="val-ch2-scale">500<span class="unit">mV/</span></span>
                     </div>
                   </div>
                   <div class="tb-timebase">
                     <span class="tb-pos" id="val-hpos">0.0s</span>
-                    <span class="tb-scale" id="val-tscale">200.0<span class="unit">µs/</span></span>
+                    <span class="tb-scale" id="val-tscale">2.00<span class="unit">ms/</span></span>
                   </div>
                   <div class="tb-acq-mode" id="val-acq-mode">Auto</div>
                   <div class="tb-trigger" id="tb-trigger">
@@ -75,7 +80,7 @@
                       <polyline points="5,7 7,4 9,7" fill="none" stroke="#f2e84b" stroke-width="1.4" />
                     </svg>
                     <span class="tb-trig-src" id="val-trig-src">1</span>
-                    <span class="tb-trig-lvl" id="val-trig-lvl">-20.0<span class="unit">mV</span></span>
+                    <span class="tb-trig-lvl" id="val-trig-lvl">1.65<span class="unit">V</span></span>
                   </div>
                 </div>
 
@@ -84,32 +89,29 @@
                   <div class="graticule-wrap">
                     <canvas id="scope-canvas"></canvas>
 
-                    <!-- Floating DVM Overlay Box -->
+                    <!-- DIFF: no prefilled demonstration readings. -->
                     <div class="dvm-overlay" id="dvm-overlay">
                       <div class="dvm-main-row">
-                        <span class="dvm-digits" id="dvm-digits">1.00</span>
+                        <span class="dvm-digits" id="dvm-digits">--</span>
                         <div class="dvm-meta">
                           <span class="dvm-mode-label" id="dvm-mode-label">Frequency</span>
-                          <span class="dvm-unit" id="dvm-unit">kHz</span>
+                          <span class="dvm-unit" id="dvm-unit">Hz</span>
                         </div>
                       </div>
                       <div class="dvm-sub-row" id="dvm-sub-row">
-                        <span>Frequency:</span>
-                        <span id="dvm-sub-val">999.98Hz</span>
+                        <span id="dvm-sub-label">Frequency:</span>
+                        <span id="dvm-sub-val">--</span>
                       </div>
                     </div>
                   </div>
 
                   <!-- On-Screen Softkey Menu -->
                   <aside class="lcd-menu" aria-label="On-screen Menu">
-                    <div class="lcd-menu-brand">
-                      <svg class="lcd-brand-wave" viewBox="0 0 36 16" aria-hidden="true">
-                        <polyline points="1,9 5,9 7,3 10,14 13,2 16,14 19,3 22,13 25,5 28,11 31,9 35,9"
-                          fill="none" stroke="#e2231a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-                      </svg>
+                    <!-- DIFF: real hardware channel identification. -->
+                    <div class="lcd-menu-brand scope-menu-brand">
                       <div class="lcd-brand-text">
-                        <span class="lcd-brand-ks">KEYSIGHT</span>
-                        <span class="lcd-brand-tech">TECHNOLOGIES</span>
+                        <span class="lcd-brand-ks">ESP SCOPE</span>
+                        <span class="lcd-brand-tech">ADC1 · GPIO34</span>
                       </div>
                     </div>
 
@@ -120,7 +122,7 @@
                         <div class="sk-label">Features</div>
                         <div class="sk-value has-icon"><span class="sk-dvm-icon"></span>DVM</div>
                       </div>
-                      <div class="lcd-softkey" data-softkey="1">
+                      <div class="lcd-softkey disabled" data-softkey="1">
                         <div class="sk-label">Source</div>
                         <div class="sk-value">1</div>
                       </div>
@@ -141,27 +143,31 @@
                   </aside>
                 </div>
 
-                <!-- LCD Bottom Measurement Bar -->
+                <!-- DIFF: measurements are computed from incoming frames. -->
                 <div class="lcd-bottombar">
                   <div class="bm-dvm-mini" id="bm-dvm-mini">
-                    <span class="bm-mini-digits" id="bm-mini-digits">1.00</span>
+                    <span class="bm-mini-digits" id="bm-mini-digits">--</span>
                     <div class="bm-mini-units">
                       <span id="bm-mini-top">Hz</span>
-                      <span id="bm-mini-bot">k</span>
+                      <span id="bm-mini-bot"></span>
                     </div>
                   </div>
                   <div class="bm-meas-list" id="bm-meas-list">
                     <div class="bm-meas-item">
                       <span class="bm-meas-name">Freq(1):</span>
-                      <span class="bm-meas-val">1.0001kHz</span>
+                      <span class="bm-meas-val">--</span>
                     </div>
                     <div class="bm-meas-item">
                       <span class="bm-meas-name">Pk-Pk(1):</span>
-                      <span class="bm-meas-val">2.59V</span>
+                      <span class="bm-meas-val">--</span>
                     </div>
                     <div class="bm-meas-item">
-                      <span class="bm-meas-name">Phase(1→2):</span>
-                      <span class="bm-meas-val">91.79°</span>
+                      <span class="bm-meas-name">RMS(1):</span>
+                      <span class="bm-meas-val">--</span>
+                    </div>
+                    <div class="bm-meas-item">
+                      <span class="bm-meas-name">Avg(1):</span>
+                      <span class="bm-meas-val">--</span>
                     </div>
                   </div>
                 </div>
@@ -169,27 +175,27 @@
               </div>
             </div>
 
-            <!-- Physical Softkey Column (Back + 6 Softkeys) -->
+            <!-- DIFF: physical softkeys with unimplemented actions disabled. -->
             <div class="bezel-softkey-col">
-              <button class="hw-btn hw-back" data-control="back" title="Back">Back</button>
+              <button class="hw-btn hw-back" data-control="back" title="Back" disabled>Back</button>
               <div class="hw-softkeys-stack">
                 <button class="hw-btn hw-softkey" data-control="softkey-0" data-softkey-btn="0" aria-label="Softkey 1"></button>
-                <button class="hw-btn hw-softkey" data-control="softkey-1" data-softkey-btn="1" aria-label="Softkey 2"></button>
+                <button class="hw-btn hw-softkey" data-control="softkey-1" data-softkey-btn="1" aria-label="Source fixed to CH1" disabled></button>
                 <button class="hw-btn hw-softkey" data-control="softkey-2" data-softkey-btn="2" aria-label="Softkey 3"></button>
                 <button class="hw-btn hw-softkey" data-control="softkey-3" data-softkey-btn="3" aria-label="Softkey 4"></button>
-                <button class="hw-btn hw-softkey" data-control="softkey-4" data-softkey-btn="4" aria-label="Softkey 5"></button>
-                <button class="hw-btn hw-softkey" data-control="softkey-5" data-softkey-btn="5" aria-label="Softkey 6"></button>
+                <button class="hw-btn hw-softkey" data-control="softkey-4" data-softkey-btn="4" aria-label="Auto range unavailable" disabled></button>
+                <button class="hw-btn hw-softkey" data-control="softkey-5" data-softkey-btn="5" aria-label="Unused softkey" disabled></button>
               </div>
             </div>
           </section>
 
-          <!-- RIGHT CONTROL PANEL -->
+          <!-- DIFF: existing control panel; unsupported hardware controls are disabled. -->
           <section class="right-controls" aria-label="Oscilloscope Controls">
 
             <!-- UPPER SECTION: AutoScale/DefaultSetup | Horizontal | Run/Stop/Single -->
             <div class="ctrl-upper">
               <div class="ctrl-left-utility">
-                <button class="hw-btn hw-light" data-control="auto-scale">Auto<br>Scale</button>
+                <button class="hw-btn hw-light" data-control="auto-scale" disabled>Auto<br>Scale</button>
                 <button class="hw-btn hw-dark" data-control="default-setup">Default<br>Setup</button>
               </div>
 
@@ -219,8 +225,8 @@
 
                   <!-- Acquire + Zoom -->
                   <div class="horiz-mid-btns">
-                    <button class="hw-btn hw-dark hw-sm" data-control="acquire">Acquire</button>
-                    <button class="hw-btn hw-round hw-dark" data-control="zoom" title="Zoom" aria-label="Zoom">
+                    <button class="hw-btn hw-dark hw-sm" data-control="acquire" disabled title="Not implemented in this firmware">Acquire</button>
+                    <button class="hw-btn hw-round hw-dark" data-control="zoom" title="Zoom" aria-label="Zoom" disabled>
                       <svg viewBox="0 0 16 16" class="zoom-svg" aria-hidden="true">
                         <circle cx="6.8" cy="6.8" r="4.2" fill="none" stroke="#d5dae0" stroke-width="1.5" />
                         <line x1="10" y1="10" x2="14" y2="14" stroke="#d5dae0" stroke-width="1.7" stroke-linecap="round" />
@@ -272,9 +278,9 @@
                   <span class="line"></span>
                 </div>
                 <div class="measure-top-row">
-                  <button class="hw-btn hw-dark hw-med" data-control="analyze">Analyze</button>
-                  <button class="hw-btn hw-dark hw-med" data-control="meas">Meas</button>
-                  <button class="hw-btn hw-dark hw-med" data-control="cursors">Cursors</button>
+                  <button class="hw-btn hw-dark hw-med" data-control="analyze" disabled title="Not implemented in this firmware">Analyze</button>
+                  <button class="hw-btn hw-dark hw-med" data-control="meas" disabled title="Not implemented in this firmware">Meas</button>
+                  <button class="hw-btn hw-dark hw-med" data-control="cursors" disabled title="Not implemented in this firmware">Cursors</button>
                   <div class="knob-unit cursor-knob-unit">
                     <button class="rotary-knob knob-sm" data-knob="cursors" data-push="cursors-select" aria-label="Cursors Knob">
                       <span class="knob-cap"><span class="knob-notch"></span></span>
@@ -283,11 +289,12 @@
                   </div>
                 </div>
                 <div class="measure-bot-row">
-                  <button class="hw-btn hw-dark hw-sq" data-control="save-recall">Save<br>Recall</button>
-                  <button class="hw-btn hw-dark hw-sq" data-control="utility">Utility</button>
-                  <button class="hw-btn hw-dark hw-sq" data-control="display">Display</button>
-                  <button class="hw-btn hw-dark hw-sq" data-control="quick-action">Quick<br>Action</button>
-                  <button class="hw-btn hw-dark hw-sq" data-control="save-usb">Save<br>to USB</button>
+                  <button class="hw-btn hw-dark hw-sq" data-control="save-recall" disabled title="Not implemented in this firmware">Save<br>Recall</button>
+                  <button class="hw-btn hw-dark hw-sq" data-control="utility" disabled title="Not implemented in this firmware">Utility</button>
+                  <button class="hw-btn hw-dark hw-sq" data-control="display" disabled title="Not implemented in this firmware">Display</button>
+                  <button class="hw-btn hw-dark hw-sq" data-control="quick-action" disabled title="Not implemented in this firmware">Quick<br>Action</button>
+                  <!-- DIFF: export the current capture as CSV. -->
+                  <button class="hw-btn hw-dark hw-sq" data-control="save-usb" title="Download current capture as CSV" disabled>Save<br>CSV</button>
                 </div>
               </div>
             </div>
@@ -316,7 +323,8 @@
                         <path d="M1,9 Q4.5,1 8,9 T15,9" fill="none" stroke="#b5bbc2" stroke-width="1.3" />
                       </svg>
                     </div>
-                    <button class="hw-btn hw-math-pill" id="btn-math" data-control="math">Math</button>
+                    <!-- DIFF: Math is unavailable on this one-channel firmware. -->
+                    <button class="hw-btn hw-math-pill" id="btn-math" data-control="math" disabled title="Requires a math trace">Math</button>
                     <div class="knob-unit">
                       <button class="rotary-knob knob-sm" data-knob="ch1-pos" data-push="ch1-zero" aria-label="Channel 1 Vertical Position">
                         <span class="knob-cap"><span class="knob-notch"></span></span>
@@ -328,27 +336,27 @@
                   <!-- Center Vertical Buttons Column -->
                   <div class="vert-mid-col">
                     <span class="push-hint center">Push<br>for Fine</span>
-                    <button class="hw-btn hw-light hw-sm" data-control="fft">FFT</button>
-                    <button class="hw-btn hw-dark hw-sm" data-control="help">Help</button>
+                    <button class="hw-btn hw-light hw-sm" data-control="fft" disabled title="Not implemented in this firmware">FFT</button>
+                    <button class="hw-btn hw-dark hw-sm" data-control="help" disabled title="Not implemented in this firmware">Help</button>
                     <span class="push-hint center">Push<br>to Zero</span>
                   </div>
 
-                  <!-- CH2 Column -->
+                  <!-- DIFF: CH2 Column -->
                   <div class="vert-col">
                     <div class="knob-row-vert">
                       <svg class="wave-glyph small-amp" viewBox="0 0 14 14" aria-hidden="true">
                         <path d="M1,7 Q4,4 7,7 T13,7" fill="none" stroke="#b5bbc2" stroke-width="1.2" />
                       </svg>
-                      <button class="rotary-knob knob-lg" data-knob="ch2-scale" data-push="ch2-fine" aria-label="Channel 2 Vertical Scale">
+                      <button class="rotary-knob knob-lg" disabled title="Channel 2 not connected" data-knob="ch2-scale" data-push="ch2-fine" aria-label="Channel 2 Vertical Scale">
                         <span class="knob-cap"><span class="knob-notch"></span></span>
                       </button>
                       <svg class="wave-glyph large-amp" viewBox="0 0 16 18" aria-hidden="true">
                         <path d="M1,9 Q4.5,1 8,9 T15,9" fill="none" stroke="#b5bbc2" stroke-width="1.3" />
                       </svg>
                     </div>
-                    <button class="hw-btn hw-ch2-bar is-active" id="btn-ch2-bar" data-control="ch2-indicator" aria-label="Channel 2 Active"></button>
+                    <button class="hw-btn hw-ch2-bar" id="btn-ch2-bar" data-control="ch2-indicator" aria-label="Channel 2 unavailable" disabled></button>
                     <div class="knob-unit">
-                      <button class="rotary-knob knob-sm" data-knob="ch2-pos" data-push="ch2-zero" aria-label="Channel 2 Vertical Position">
+                      <button class="rotary-knob knob-sm" disabled title="Channel 2 not connected" data-knob="ch2-pos" data-push="ch2-zero" aria-label="Channel 2 Vertical Position">
                         <span class="knob-cap"><span class="knob-notch"></span></span>
                       </button>
                       <div class="arrow-pair">▲ ▼</div>
@@ -358,8 +366,8 @@
                   <!-- Channel Select Stack (1, 2, External) -->
                   <div class="vert-ch-stack">
                     <button class="hw-btn hw-ch-btn hw-ch1-btn is-active" id="btn-ch1" data-control="ch1">1</button>
-                    <button class="hw-btn hw-ch-btn hw-ch2-btn is-active" id="btn-ch2" data-control="ch2">2</button>
-                    <button class="hw-btn hw-light hw-ext-btn" data-control="external">External</button>
+                    <button class="hw-btn hw-ch-btn hw-ch2-btn" id="btn-ch2" data-control="ch2" disabled title="Channel 2 not connected">2</button>
+                    <button class="hw-btn hw-light hw-ext-btn" data-control="external" disabled title="External input unavailable">External</button>
                   </div>
                 </div>
               </div>
@@ -372,28 +380,28 @@
                   <span class="knob-cap"><span class="knob-notch"></span></span>
                 </button>
                 <div class="trig-level-label">Level</div>
-                <button class="hw-btn hw-dark hw-trig-btn" data-control="trigger">Trigger</button>
+                <button class="hw-btn hw-dark hw-trig-btn" data-control="trigger" disabled title="Not implemented in this firmware">Trigger</button>
                 <div class="force-wrap">
                   <span class="force-label">Force</span>
-                  <button class="hw-btn hw-round-xs hw-dark" data-control="force-trig" aria-label="Force Trigger"></button>
+                  <button class="hw-btn hw-round-xs hw-dark" data-control="force-trig" aria-label="Force Trigger" disabled title="Not implemented in this firmware"></button>
                 </div>
-                <button class="hw-btn hw-light hw-wavegen-btn" data-control="wave-gen">Wave<br>Gen</button>
+                <button class="hw-btn hw-light hw-wavegen-btn" data-control="wave-gen" disabled title="Not implemented in this firmware">Wave<br>Gen</button>
               </div>
             </div>
 
           </section>
         </main>
 
-        <!-- BOTTOM FRONT APRON -->
+        <!-- DIFF: decorative connectors only; no high-voltage ratings or physical BNC required. -->
         <footer class="bottom-apron" aria-label="Front Panel Connectors and Power">
           <div class="apron-left">
-            <button class="hw-btn power-btn" data-control="power" aria-label="Power Switch"></button>
+            <button class="hw-btn power-btn" data-control="power" aria-label="Power Switch" disabled title="Not implemented in this firmware"></button>
             <div class="power-symbols">
               <div class="pwr-row"><span class="pwr-cap"></span><span class="pwr-sym">○</span></div>
               <div class="pwr-row"><span class="pwr-cap"></span><span class="pwr-sym">|</span></div>
             </div>
 
-            <div class="usb-port" title="USB Host Port">
+            <div class="usb-port" title="Illustration only; download CSV using Save CSV">
               <div class="usb-inner">
                 <div class="usb-tongue"></div>
               </div>
@@ -411,7 +419,7 @@
             <div class="probe-comp-group">
               <span class="apron-tiny-label">Demo</span>
               <div class="probe-posts">
-                <span class="metal-post" title="Probe Comp"></span>
+                <span class="metal-post" title="Illustration only"></span>
                 <span class="metal-post" title="Ground"></span>
               </div>
               <div class="probe-labels">
@@ -422,7 +430,7 @@
           </div>
 
           <div class="apron-center">
-            <div class="bnc-socket" title="Gen Out">
+            <div class="bnc-socket" title="Illustration only; firmware test output GPIO25">
               <div class="bnc-nut">
                 <div class="bnc-barrel">
                   <div class="bnc-dielectric">
@@ -433,7 +441,7 @@
             </div>
             <div class="gen-out-label">
               <span class="esd-warn">⚠</span>
-              <span>Gen<br>Out</span>
+              <span>GPIO25<br>Test</span>
             </div>
           </div>
 
@@ -441,7 +449,7 @@
             <!-- CH1 BNC -->
             <div class="ch-bnc-block">
               <div class="bnc-badge badge-ch1">1</div>
-              <div class="bnc-socket ring-ch1" title="Channel 1 Input">
+              <div class="bnc-socket ring-ch1" title="CH1 uses GPIO34, not a BNC connector">
                 <div class="bnc-nut">
                   <div class="bnc-barrel">
                     <div class="bnc-dielectric">
@@ -452,14 +460,14 @@
               </div>
               <div class="bnc-spec-text">
                 <span class="esd-warn">⚠</span>
-                <span>CH1 and CH2<br>Inputs<br>1MΩ ≈ 16pF<br>150V RMS</span>
+                <span>CH1 / GPIO34<br>Low voltage only<br>0–3.3 V max*</span>
               </div>
             </div>
 
             <!-- CH2 BNC -->
             <div class="ch-bnc-block">
               <div class="bnc-badge badge-ch2">2</div>
-              <div class="bnc-socket ring-ch2" title="Channel 2 Input">
+              <div class="bnc-socket ring-ch2" title="Channel 2 not connected">
                 <div class="bnc-nut">
                   <div class="bnc-barrel">
                     <div class="bnc-dielectric">
@@ -470,14 +478,14 @@
               </div>
               <div class="bnc-spec-text">
                 <span class="esd-warn">⚠</span>
-                <span>Ext Trig<br>Input<br>30V RMS</span>
+                <span>CH2<br>Not connected<br>*ADC range varies</span>
               </div>
             </div>
 
             <!-- Ext Trig BNC -->
             <div class="ch-bnc-block">
               <div class="bnc-badge badge-ext">Ext<br>Trig</div>
-              <div class="bnc-socket ring-ext" title="External Trigger Input">
+              <div class="bnc-socket ring-ext" title="External trigger not connected">
                 <div class="bnc-nut">
                   <div class="bnc-barrel">
                     <div class="bnc-dielectric">
