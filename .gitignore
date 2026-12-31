@@ -1,0 +1,21 @@
+# Dependencies & Build Outputs
+node_modules/
+dist/
+build/
+
+# Python / Backend Environments
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Environment & Logs
+.env
+.env.*
+*.log
+
+# OS & Editor Files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
